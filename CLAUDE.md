@@ -4,6 +4,9 @@ The log viewer shared by my Mac apps (Starseed, Tadpole, Attic, AM2R Launcher
 Plus, UnbloatMyMac and the next ones). A change here reaches every app at its
 next package update, so keep the API stable and additive.
 
+Shared rules for how every project is laid out and named:
+@~/.claude/project-layout.md
+
 ## Layout
 
 - `Sources/LogKit/` no SwiftUI: `LogEntry` (levels, entries, metadata, insights,
