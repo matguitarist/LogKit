@@ -1,5 +1,12 @@
 # Fix log
 
+## 2026-12-09 The log file lost repeats, level changes and details
+
+Symptom: `LogStore`'s file showed "slow" once where the viewer showed "slow ×40", an error logged right after a warning with the same text was missing, and no detail ever reached the file.
+Cause: `LogFileWriter` skipped any message equal to the last one from the same source, whatever its level, kept no count, and took no detail.
+Fix: the writer folds only an identical line (level, source, message, detail), writes "  (×N)" under it when the run ends or on `flushFile()`, and writes details as "  │ " lines; `LogKitFormat.parser` (and the new `LogKitFormat.parser(finish:)`) reads both back into `repeats` and `detail`.
+Rule: when two copies of a log fold repeats (memory and file), they must fold on the same key and both keep the count.
+
 ## 2026-12-09 A message in brackets read back with a source
 
 Symptom: `post(.info, "[Steam] connected", source: "")` showed in the log file viewer as source "Steam", message "connected".

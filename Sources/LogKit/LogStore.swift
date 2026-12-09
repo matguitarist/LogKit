@@ -51,7 +51,7 @@ public final class LogStore {
     /// their date too ("11-05 11:43:53"). `detail` is what's behind the
     /// message, shown by the entry inspector.
     public nonisolated func post(_ level: LogLevel, _ message: String, source: String, date: Date, detail: String? = nil) {
-        writer?.write(date: date, level: level, source: source, message: message)
+        writer?.write(date: date, level: level, source: source, message: message, detail: detail)
         if inbox.add(LogInbox.Item(date: date, level: level, source: source, message: message, detail: detail)) {
             Task { @MainActor in self.flush() }
         }
@@ -133,7 +133,8 @@ final class LogInbox: @unchecked Sendable {
 }
 
 /// Appends lines on its own queue and rotates the file when it grows too big.
-/// The same line from the same source right after is written once.
+/// The same message right after (same level, source and details) is written
+/// once, followed by "  (×N)" when the run ends or the file is synced.
 final class LogFileWriter: @unchecked Sendable {
     private let url: URL
     private let previousURL: URL
@@ -141,7 +142,10 @@ final class LogFileWriter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "LogKit.LogFileWriter", qos: .utility)
     private var handle: FileHandle?
     private var size = 0
-    private var lastLines: [String: String] = [:]
+    /// The last line written, and how many times it was posted in a row.
+    private var last: (level: LogLevel, source: String, message: String, detail: String?)?
+    private var repeats = 0
+    private var repeatsWritten = 1
 
     init(url: URL, maxBytes: Int) {
         self.url = url
@@ -150,25 +154,42 @@ final class LogFileWriter: @unchecked Sendable {
         previousURL = url.deletingLastPathComponent().appending(path: "\(name).previous.\(url.pathExtension.isEmpty ? "log" : url.pathExtension)")
     }
 
-    func write(date: Date, level: LogLevel, source: String, message: String) {
+    func write(date: Date, level: LogLevel, source: String, message: String, detail: String? = nil) {
         queue.async { [self] in
-            guard lastLines[source] != message else { return }
-            lastLines[source] = message
-            let data = Data((LogKitFormat.line(date: date, level: level, source: source, message: message) + "\n").utf8)
-            if handle == nil { open() }
-            if size + data.count > maxBytes { rotate() }
-            guard let handle else { return }
-            do {
-                try handle.write(contentsOf: data)
-                size += data.count
-            } catch {
-                self.handle = nil
+            if let last, last.level == level, last.source == source, last.message == message, last.detail == detail {
+                repeats += 1
+                return
             }
+            writeRepeats()
+            last = (level, source, message, detail)
+            repeats = 1
+            repeatsWritten = 1
+            append(LogKitFormat.line(date: date, level: level, source: source, message: message, detail: detail))
         }
     }
 
     /// Waits until every line posted so far is on disk (tests, and before quitting).
-    func sync() { queue.sync {} }
+    func sync() { queue.sync { writeRepeats() } }
+
+    /// "  (×N)" under the last line, when it was posted again since.
+    private func writeRepeats() {
+        guard last != nil, repeats > repeatsWritten else { return }
+        append(LogKitFormat.repeatsLine(repeats))
+        repeatsWritten = repeats
+    }
+
+    private func append(_ line: String) {
+        let data = Data((line + "\n").utf8)
+        if handle == nil { open() }
+        if size + data.count > maxBytes { rotate() }
+        guard let handle else { return }
+        do {
+            try handle.write(contentsOf: data)
+            size += data.count
+        } catch {
+            self.handle = nil
+        }
+    }
 
     private func open() {
         let manager = FileManager.default

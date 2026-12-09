@@ -114,8 +114,46 @@ public struct BracketLogParser: LogParser {
 
 /// The format `LogStore` writes: "2026-11-06T22:14:05-05:00 WARN [Source] message".
 /// Times are local with their offset, so the viewer shows "22:14:05" as is.
+/// Under a message, lines starting with "  │ " are its details, and "  (×12)"
+/// says how many times it was logged in a row.
 public enum LogKitFormat {
-    public static let parser = LineLogParser(parseLine: parseLine)
+    public static let parser = LineLogParser(parseLine: parseLine, finish: readExtras)
+
+    /// LogKit's format with the app's own finish step (metadata, insights);
+    /// details and repeat counts are read first.
+    public static func parser(finish: @escaping @Sendable (inout LogDocument) -> Void) -> LineLogParser {
+        LineLogParser(parseLine: parseLine, finish: { document in
+            readExtras(&document)
+            finish(&document)
+        })
+    }
+
+    static let detailPrefix = "  │ "
+
+    /// Moves detail lines and repeat counts out of the messages into
+    /// `LogEntry.detail` and `LogEntry.repeats`.
+    public static func readExtras(_ document: inout LogDocument) {
+        for index in document.entries.indices where document.entries[index].message.utf8.contains(0x0A) {
+            var message: [Substring] = [], detail: [Substring] = []
+            var repeats: Int?
+            for line in document.entries[index].message.split(separator: "\n", omittingEmptySubsequences: false) {
+                if line.hasPrefix(detailPrefix) {
+                    detail.append(line.dropFirst(detailPrefix.count))
+                } else if line.hasPrefix("  (×"), line.hasSuffix(")"), let count = Int(line.dropFirst(4).dropLast()) {
+                    repeats = count
+                } else {
+                    message.append(line)
+                }
+            }
+            guard !detail.isEmpty || repeats != nil else { continue }
+            document.entries[index].message = message.joined(separator: "\n")
+            if !detail.isEmpty { document.entries[index].detail = detail.joined(separator: "\n") }
+            if let repeats { document.entries[index].repeats = repeats }
+        }
+    }
+
+    /// The line under a message logged `count` times in a row.
+    public static func repeatsLine(_ count: Int) -> String { "  (×\(count))" }
 
     public static func parseLine(_ line: Substring) -> ParsedLine? {
         let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: false)
@@ -133,12 +171,19 @@ public enum LogKitFormat {
         return ParsedLine(time: time, level: level, code: String(parts[1]), source: source, message: String(rest))
     }
 
-    /// One line (or more, for a multi-line message) in this format.
-    public static func line(date: Date, level: LogLevel, source: String, message: String, timeZone: TimeZone = .current) -> String {
+    /// One line (or more, for a multi-line message or details) in this format.
+    public static func line(date: Date, level: LogLevel, source: String, message: String, detail: String? = nil,
+                            timeZone: TimeZone = .current) -> String {
         // "[] " marks a missing source when the message itself starts with "[",
         // so "[Steam] connected" doesn't read back as from Steam.
         let source = !source.isEmpty ? "[\(source)] " : message.hasPrefix("[") ? "[] " : ""
-        return "\(timestamp(date, timeZone: timeZone)) \(level.code) \(source)\(message)"
+        var line = "\(timestamp(date, timeZone: timeZone)) \(level.code) \(source)\(message)"
+        if let detail, !detail.isEmpty {
+            for part in detail.split(separator: "\n", omittingEmptySubsequences: false) {
+                line += "\n" + detailPrefix + part
+            }
+        }
+        return line
     }
 
     /// "2026-11-06T22:14:05-05:00", built by hand: DateFormatter isn't Sendable.

@@ -242,6 +242,26 @@ struct StoreTests {
         #expect(written.map(\.source) == ["App", "Dolphin"])
     }
 
+    @Test("The file keeps a repeat whose level changed, how many times a line repeated, and the details")
+    @MainActor
+    func fileRepeatsAndDetails() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)/App.log")
+        let store = LogStore(fileURL: url)
+        for _ in 0..<3 { store.post(.info, "slow", source: "Dolphin") }
+        store.post(.error, "slow", source: "Dolphin")
+        store.post(.info, "ran", source: "Commands", date: Date(), detail: "defaults write a b\n  -bool true")
+        store.post(.info, "tick", source: "App")
+        store.post(.info, "tick", source: "App")
+        store.flushFile()
+        store.post(.info, "tick", source: "App")
+        store.flushFile()
+        let written = try LogFiles.load(url, parser: LogKitFormat.parser).entries
+        #expect(written.map(\.message) == ["slow", "slow", "ran", "tick"])
+        #expect(written.map(\.level) == [.info, .error, .info, .info])
+        #expect(written.map(\.repeats) == [3, 1, 1, 3])
+        #expect(written[2].detail == "defaults write a b\n  -bool true")
+    }
+
     @Test("The file rotates once it's too big")
     @MainActor
     func rotation() async throws {
