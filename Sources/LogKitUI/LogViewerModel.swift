@@ -214,11 +214,43 @@ public final class LogViewerModel {
         return nil
     }
 
-    /// Earlier sessions in the logs folder, newest first.
+    /// Earlier sessions in the logs folder, newest first. Listed when first
+    /// asked, then again on each Reload and when the viewer opens, not on every redraw.
     public var sessions: [URL] {
-        guard let file = fileSource, let folder = file.folder else { return [] }
+        fileList.sessions
+    }
+
+    /// Whether one of the source's named files exists, as of the last listing.
+    public func fileExists(_ url: URL) -> Bool {
+        fileList.existing.contains(url.standardizedFileURL)
+    }
+
+    private var fileListRevision = 0
+    @ObservationIgnored private var fileListCache: (sessions: [URL], existing: Set<URL>)?
+
+    private var fileList: (sessions: [URL], existing: Set<URL>) {
+        _ = fileListRevision   // observed: a new listing redraws the menu
+        if let fileListCache { return fileListCache }
+        let list = fileSource.map(Self.listFiles) ?? ([], [])
+        fileListCache = list
+        return list
+    }
+
+    /// Lists the sessions and checks the named files off the main actor.
+    func refreshFileList() async {
+        guard let file = fileSource else { return }
+        fileListCache = await Task.detached { Self.listFiles(file) }.value
+        fileListRevision &+= 1
+    }
+
+    private nonisolated static func listFiles(_ file: LogFileSource) -> (sessions: [URL], existing: Set<URL>) {
+        let manager = FileManager.default
+        let existing = Set(file.files.map(\.url.standardizedFileURL)
+            .filter { manager.fileExists(atPath: $0.path(percentEncoded: false)) })
+        guard let folder = file.folder else { return ([], existing) }
         let named = Set(file.files.map(\.url.standardizedFileURL))
-        return LogFiles.sessions(in: folder, prefix: file.sessionPrefix).filter { !named.contains($0.standardizedFileURL) }
+        let sessions = LogFiles.sessions(in: folder, prefix: file.sessionPrefix).filter { !named.contains($0.standardizedFileURL) }
+        return (sessions, existing)
     }
 
     // MARK: Actions
@@ -243,6 +275,7 @@ public final class LogViewerModel {
 
     /// Reads the file again; with `force` false, only when it changed.
     public func reload(force: Bool = true) async {
+        if force { await refreshFileList() }
         guard let file = fileSource, let url = fileURL else { return }
         guard let modified = LogFiles.modificationDate(of: url) else {
             fileDocument = nil

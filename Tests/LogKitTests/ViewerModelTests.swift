@@ -131,6 +131,33 @@ struct ViewerModelTests {
         #expect(model.displayed?.entries.count == 2)
     }
 
+    @Test("Earlier sessions and which named files exist are listed once per reload, not on every redraw")
+    func fileList() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func make(_ name: String, _ time: Double) throws {
+            let url = folder.appending(path: name)
+            try "[00:00:01 INFO A] x\n".write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: time)], ofItemAtPath: url.path(percentEncoded: false))
+        }
+        try make("latest.log", 3000)
+        try make("s1.log", 1000)
+        try make("s2.log", 2000)
+        let crash = folder.appending(path: "crash.log")
+        let model = LogViewerModel(file: LogFileSource(files: [.init("Latest", url: folder.appending(path: "latest.log")),
+                                                               .init("Crash", url: crash)],
+                                                       folder: folder, parser: BracketLogParser()))
+        #expect(model.sessions.map(\.lastPathComponent) == ["s2.log", "s1.log"])
+        #expect(model.fileExists(folder.appending(path: "latest.log")))
+        #expect(!model.fileExists(crash))
+        try make("s3.log", 2500)
+        try make("crash.log", 2600)
+        #expect(model.sessions.count == 2)          // cached until the next reload
+        await model.reload()
+        #expect(model.sessions.map(\.lastPathComponent) == ["s3.log", "s2.log", "s1.log"])
+        #expect(model.fileExists(crash))
+    }
+
     @Test("Newest first shows the latest message at the top")
     func newestFirst() async throws {
         let store = LogStore()

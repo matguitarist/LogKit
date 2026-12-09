@@ -380,7 +380,7 @@ public struct LogViewer: View {
                 Menu {
                     ForEach(file.files, id: \.self) { named in
                         Button(named.title) { model.fileURL = named.url }
-                            .disabled(!FileManager.default.fileExists(atPath: named.url.path(percentEncoded: false)))
+                            .disabled(!model.fileExists(named.url))
                     }
                     let sessions = model.sessions
                     if !sessions.isEmpty {
