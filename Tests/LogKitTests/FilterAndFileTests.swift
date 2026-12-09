@@ -208,6 +208,42 @@ struct FileTests {
         #expect(try String(contentsOf: fresh, encoding: .utf8) == "new")
     }
 
+    @Test("Following a file reads only what was added, and reads it all again when it was replaced")
+    func followTail() throws {
+        let url = try temporaryFolder().appending(path: "live.log")
+        func append(_ text: String) throws {
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(text.utf8))
+            try handle.close()
+        }
+        try (0..<20).map { "[00:00:00 INFO A] line \($0)\n" }.joined().write(to: url, atomically: false, encoding: .utf8)
+        var tail = try LogFiles.tail(of: url, maxBytes: 200)
+        let firstStart = tail.startOffset
+        try append("[00:00:01 INFO A] more 1\n[00:00:01 INFO A] more 2\n")
+        tail = try tail.updated()
+        // The same as reading the end again from scratch.
+        let fresh = try LogFiles.tail(of: url, maxBytes: 200)
+        #expect(tail.endOffset == fresh.endOffset)
+        #expect(tail.startOffset > firstStart)
+        #expect(tail.text.hasSuffix("more 2\n"))
+        #expect(tail.text.hasPrefix("[00:00:"))
+        #expect(tail.data.count <= 200)
+        #expect(try tail.updated().endOffset == tail.endOffset)   // nothing new
+
+        // Unbounded: everything stays.
+        var whole = try LogFiles.tail(of: url)
+        try append("[00:00:02 INFO A] last\n")
+        whole = try whole.updated()
+        #expect(whole.parse(with: BracketLogParser()).entries.count == 23)
+
+        // Written over: read again from the start.
+        try "[00:00:03 INFO A] fresh\n".write(to: url, atomically: false, encoding: .utf8)
+        whole = try whole.updated()
+        #expect(whole.startOffset == 0)
+        #expect(whole.parse(with: BracketLogParser()).entries.map(\.message) == ["fresh"])
+    }
+
     @Test("Sessions: newest first, filtered by prefix and extension")
     func sessions() throws {
         let folder = try temporaryFolder()

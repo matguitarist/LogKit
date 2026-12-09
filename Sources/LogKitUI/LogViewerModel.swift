@@ -255,8 +255,10 @@ public final class LogViewerModel {
         guard force || modified != lastModified else { return }
         let parser = file.parser, maxBytes = file.maxBytes
         do {
+            // Following a file reads only what was added since the last read.
+            let previous = force ? nil : fileTail.flatMap { $0.url == url && $0.maxBytes == maxBytes ? $0 : nil }
             let (tail, document) = try await Task.detached {
-                let tail = try LogFiles.tail(of: url, maxBytes: maxBytes)
+                let tail = try previous?.updated() ?? LogFiles.tail(of: url, maxBytes: maxBytes)
                 return (tail, tail.parse(with: parser))
             }.value
             guard url == fileURL else { return }   // another file was picked meanwhile

@@ -46,6 +46,36 @@ public struct LogFileTail: Sendable {
         return Data(data[max(data.startIndex, end - count)..<end])
     }
 
+    /// The file's end after it grew, reading only the bytes added since. A file
+    /// replaced, emptied or written over is read again from its end.
+    public func updated() throws -> LogFileTail {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        let sameFile = fileID == nil || LogFiles.fileID(of: url) == fileID
+        guard sameFile, size >= endOffset else { return try LogFiles.tail(of: url, maxBytes: maxBytes) }
+        guard size > endOffset else { return self }
+        // The last bytes read must still be there, or the file was written over.
+        let check = data.suffix(64)
+        if !check.isEmpty {
+            try handle.seek(toOffset: endOffset - UInt64(check.count))
+            guard try handle.read(upToCount: check.count) == check else {
+                return try LogFiles.tail(of: url, maxBytes: maxBytes)
+            }
+        }
+        try handle.seek(toOffset: endOffset)
+        var next = self
+        next.data.append(try handle.readToEnd() ?? Data())
+        if next.data.count > maxBytes {
+            // Keep the last maxBytes, from the start of a line, as `LogFiles.tail` does.
+            let cut = next.data.startIndex + next.data.count - maxBytes
+            let lineStart = next.data[cut...].firstIndex(of: 0x0A).map { $0 + 1 } ?? next.data.endIndex
+            next.startOffset += UInt64(lineStart - next.data.startIndex)
+            next.data = Data(next.data[lineStart...])
+        }
+        return next
+    }
+
     public func parse(with parser: any LogParser) -> LogDocument {
         var document = parser.parse(text)
         document.truncated = truncated
