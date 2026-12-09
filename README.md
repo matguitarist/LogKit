@@ -21,7 +21,7 @@ macOS 14 or later. English, French, German, Spanish, Brazilian Portuguese and Si
 - Optionally, Hide Repeats also hides a chatty message logged more than N times anywhere (`filter.repeatLimit`), and newest first (`model.newestFirst`)
 - How many messages are shown ("12 of 1,204 messages"), and Show All Messages when a filter hides some
 - Latest, crash and earlier session files, Open Log File…, Open Logs Folder
-- Copy selected lines, Copy Shown Messages (⇧⌘C), Copy Log File, Export Log…, Show in Finder
+- Copy selected lines (⌘C or the context menu), Copy Shown Messages (⇧⌘C), Copy Log File (its end when it's big), Export Log… (the destination is replaced only once the copy worked), Show in Finder
 - Details behind a message (`LogEntry.detail`: the exact command or value), searched and copied, with Copy Details
 - A banner, header items, an inspector (of the log, or of the selected entries with `entryInspector`; double-click opens it) and Share actions, all optional, from the app
 
@@ -30,7 +30,7 @@ macOS 14 or later. English, French, German, Spanish, Brazilian Portuguese and Si
 SwiftPM (`Package.swift`):
 
 ```swift
-.package(url: "https://github.com/matguitarist/LogKit", from: "0.4.0"),
+.package(url: "https://github.com/matguitarist/LogKit", from: "0.6.0"),
 // in the app target:
 .product(name: "LogKitUI", package: "LogKit"),
 ```
@@ -41,7 +41,7 @@ XcodeGen (`project.yml`):
 packages:
   LogKit:
     url: https://github.com/matguitarist/LogKit
-    from: 0.4.0
+    from: 0.6.0
 targets:
   App:
     dependencies:
@@ -84,6 +84,12 @@ always show. An activity log read from the latest event back sets
 Another format: `LineLogParser { line in ... }` returns a `ParsedLine` for a
 line that starts an entry and nil for a line that continues one.
 
+The viewer reads a file as a `LogFileTail` (`LogFiles.tail(of:maxBytes:)`):
+Follow Live reads only the bytes added since (`updated()`), and Clear
+remembers a byte offset, so it holds on a big file read from its end and
+lets a new session written over the file show in full. Filtering and counts
+run off the main actor, once per change of the log or the filter.
+
 ## The app's own log
 
 ```swift
@@ -98,7 +104,11 @@ LogViewer(model: LogViewerModel(store: .app))
 ```
 
 The file uses LogKit's format, `2026-11-06T22:14:05-05:00 WARN [Source] message`,
-which `LogKitFormat.parser` reads back.
+which `LogKitFormat.parser` reads back. A message's details follow it on lines
+starting with `  │ `, and a message posted again right after is written once,
+then `  (×12)` when the run ends (or on `flushFile()`). A message without a
+source that starts with `[` is written after `[] `. An app with its own
+finish step uses `LogKitFormat.parser(finish:)` to keep details and counts.
 
 ## A live stream from elsewhere (a container, a server)
 
