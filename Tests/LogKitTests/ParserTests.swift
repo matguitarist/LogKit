@@ -68,6 +68,16 @@ struct ParserTests {
         #expect(parsed.message == "started")
     }
 
+    @Test("A message that starts with brackets, logged without a source, reads back without one")
+    func ownFormatBracketMessage() throws {
+        let line = LogKitFormat.line(date: Date(timeIntervalSince1970: 0), level: .info, source: "", message: "[Steam] connected")
+        let parsed = try #require(LogKitFormat.parseLine(Substring(line)))
+        #expect(parsed.source == "")
+        #expect(parsed.message == "[Steam] connected")
+        // Lines written before stay as they were read.
+        #expect(LogKitFormat.parseLine("2026-11-05T22:14:05+01:00 INFO [App] started")?.source == "App")
+    }
+
     @Test("A custom line parser and its finish step")
     func customParser() {
         let parser = LineLogParser(parseLine: { line in

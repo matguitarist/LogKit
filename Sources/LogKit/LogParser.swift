@@ -135,7 +135,9 @@ public enum LogKitFormat {
 
     /// One line (or more, for a multi-line message) in this format.
     public static func line(date: Date, level: LogLevel, source: String, message: String, timeZone: TimeZone = .current) -> String {
-        let source = source.isEmpty ? "" : "[\(source)] "
+        // "[] " marks a missing source when the message itself starts with "[",
+        // so "[Steam] connected" doesn't read back as from Steam.
+        let source = !source.isEmpty ? "[\(source)] " : message.hasPrefix("[") ? "[] " : ""
         return "\(timestamp(date, timeZone: timeZone)) \(level.code) \(source)\(message)"
     }
 

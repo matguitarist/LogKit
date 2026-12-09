@@ -1,5 +1,12 @@
 # Fix log
 
+## 2026-12-09 A message in brackets read back with a source
+
+Symptom: `post(.info, "[Steam] connected", source: "")` showed in the log file viewer as source "Steam", message "connected".
+Cause: LogKit's format writes the source as "[Source] " and omits it when empty, so a message starting with "[" looked like a source.
+Fix: `LogKitFormat.line` writes an empty "[] " source before such a message; `parseLine` already reads "[]" as no source.
+Rule: a format whose optional field is recognized by its delimiter must mark the field as empty whenever the next text starts with that delimiter.
+
 ## 2026-12-09 The "—" problem chip showed nothing
 
 Symptom: a log whose problems have no source showed a "— (3)" chip; clicking it gave "No Matching Messages".
