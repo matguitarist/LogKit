@@ -147,6 +147,7 @@ public final class LogViewerModel {
             Task { await updateCleared() }
         case .store(let store):
             clearMark = ClearMark(lastID: store.entries.last?.id ?? 0)
+            store.endRepeats()
         }
     }
 

@@ -20,6 +20,8 @@ public final class LogStore {
     public nonisolated let limit: Int
 
     private var nextID = 0
+    /// Set by `endRepeats()`: the next message starts its own entry.
+    private var repeatsEnded = false
     private nonisolated let writer: LogFileWriter?
     private nonisolated let inbox = LogInbox()
 
@@ -55,6 +57,12 @@ public final class LogStore {
         }
     }
 
+    /// The next message starts its own entry, even when it repeats the last
+    /// one. The viewer calls it on Clear, so a repeat doesn't fold into a hidden entry.
+    public func endRepeats() {
+        repeatsEnded = true
+    }
+
     /// Empties the viewer's copy; the file keeps everything.
     public func clearMemory() {
         entries.removeAll()
@@ -67,10 +75,11 @@ public final class LogStore {
         guard !items.isEmpty else { return }
         var updated = entries
         for item in items {
-            if let last = updated.last, last.level == item.level, last.source == item.source,
+            if !repeatsEnded, let last = updated.last, last.level == item.level, last.source == item.source,
                last.message == item.message, last.detail == item.detail {
                 updated[updated.count - 1].repeats += 1
             } else {
+                repeatsEnded = false
                 nextID += 1
                 updated.append(LogEntry(id: nextID, time: Self.clockTime(item.date), level: item.level,
                                         source: item.source, message: item.message, detail: item.detail))

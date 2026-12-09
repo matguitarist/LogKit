@@ -39,6 +39,19 @@ struct ViewerModelTests {
         #expect(model.loadError != nil)
     }
 
+    @Test("After Clear, the same message logged again shows instead of folding into a hidden one")
+    func repeatAfterClear() async throws {
+        let store = LogStore()
+        let model = LogViewerModel(store: store)
+        store.post(.warning, "slow", source: "Dolphin")
+        for _ in 0..<50 where store.entries.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        model.clear()
+        store.post(.warning, "slow", source: "Dolphin")
+        for _ in 0..<50 where store.entries.count < 2 && store.entries.first?.repeats == 1 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(model.document?.entries.map(\.message) == ["slow"])
+        #expect(model.hiddenCount == 1)
+    }
+
     @Test("Newest first shows the latest message at the top")
     func newestFirst() async throws {
         let store = LogStore()
