@@ -114,6 +114,23 @@ struct EntryDetailTests {
             """)
     }
 
+    @Test("⌘C copies the selected rows as shown, with their repeat counts and details")
+    func copySelection() async throws {
+        let store = LogStore()
+        let model = LogViewerModel(store: store)
+        #expect(model.selectionText.isEmpty)
+        store.post(.info, "one", source: "App", date: Date(), detail: "the detail")
+        store.post(.warning, "two", source: "App")
+        store.post(.info, "three", source: "App")
+        for _ in 0..<50 where store.entries.count < 3 { try await Task.sleep(for: .milliseconds(20)) }
+        let ids = store.entries.map(\.id)
+        model.selection = [ids[2], ids[0]]
+        let time = try #require(store.entries.first?.time), last = try #require(store.entries.last?.time)
+        #expect(model.selectionText == "\(time) INFO [App] one\n    the detail\n\(last) INFO [App] three")
+        model.newestFirst = true
+        #expect(model.selectionText.hasPrefix("\(last) INFO [App] three"))
+    }
+
     @Test("The entry inspector gets the selected entries, in log order")
     func selection() async throws {
         let store = LogStore()

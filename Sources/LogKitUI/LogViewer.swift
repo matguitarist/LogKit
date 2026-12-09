@@ -327,6 +327,10 @@ public struct LogViewer: View {
                     .id(entry.id)
             }
             .listStyle(.plain)
+            .onCopyCommand {
+                let text = model.selectionText
+                return text.isEmpty ? [] : [NSItemProvider(object: text as NSString)]
+            }
             .contextMenu(forSelectionType: LogEntry.ID.self) { ids in
                 Button(String(localized: "Copy", bundle: .module)) {
                     copy(LogDocument.text(of: entries.filter { ids.contains($0.id) }))

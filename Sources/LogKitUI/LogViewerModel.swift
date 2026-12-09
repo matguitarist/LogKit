@@ -118,6 +118,12 @@ public final class LogViewerModel {
         return newestFirst ? shown.reversed() : shown
     }
 
+    /// The selected rows as text, in the order shown: what ⌘C and Copy put on the pasteboard.
+    public var selectionText: String {
+        guard !selection.isEmpty else { return "" }
+        return LogDocument.text(of: shownEntries.filter { selection.contains($0.id) })
+    }
+
     /// Messages hidden by Clear, for the header.
     public var hiddenCount: Int {
         guard let clearMark else { return 0 }

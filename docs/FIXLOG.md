@@ -1,5 +1,12 @@
 # Fix log
 
+## 2026-12-09 ⌘C did nothing on selected rows
+
+Symptom: selecting rows and pressing ⌘C left the pasteboard as it was, though the README promises "Copy selected lines"; only the context menu's Copy worked.
+Cause: a SwiftUI `List` with a selection doesn't answer the Copy command by itself, and the viewer gave it no `onCopyCommand`.
+Fix: the list answers Copy with `LogViewerModel.selectionText`, the selected rows as shown (repeat counts and details included).
+Rule: a list whose rows can be selected answers Edit > Copy (⌘C) through `onCopyCommand`; a context-menu Copy is not a substitute.
+
 ## 2026-12-09 Export Log could delete the file it was asked to replace
 
 Symptom: Export Log… over an existing file whose copy then failed (a read error, a full disk) left nothing at the destination and said nothing.
