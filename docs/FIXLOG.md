@@ -1,5 +1,12 @@
 # Fix log
 
+## 2026-12-09 Clear stopped working on a big log file
+
+Symptom: on a log over 8 MB (read from its end only), Clear worked until the next message, then every earlier message came back.
+Cause: a file's `ClearMark` identified the session by the first message read and hid the first N entries; reading only the tail moves both as the file grows.
+Fix: `ClearMark(file:tail:)` remembers the byte offset of the end of the last line read, the 64 bytes before it and the file's number; `apply(to:tail:file:parser:)` shows what was written after it, and treats a shorter file or other bytes there as a new session. The viewer reads files as a `LogFileTail` (`LogFiles.tail(of:)`).
+Rule: mark a place in a file by its byte offset (checked against the bytes there), never by counting entries or by the first line of a window that moves.
+
 ## 2026-12-09 A message logged again after Clear never showed
 
 Symptom: in an app's own log, Clear (⌘K) then the same warning logged again: the viewer stayed on "Log Cleared".

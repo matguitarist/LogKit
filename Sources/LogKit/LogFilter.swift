@@ -116,11 +116,17 @@ public struct LogSummary: Sendable {
 public struct ClearMark: Hashable, Sendable {
     public var file: URL?
     public var session: String?
-    /// Entries hidden from a file's log.
+    /// Entries hidden from a file's log, for a mark made without a `LogFileTail`.
     public var entryCount: Int
     /// For a `LogStore`: entries up to this id are hidden.
     public var lastID: Int?
     public var date: Date
+    /// For a file read as a `LogFileTail`: what's before this offset is hidden.
+    public var byteOffset: UInt64?
+    /// The bytes just before `byteOffset`, to tell the same file from a new session written over it.
+    public var precedingBytes: Data?
+    /// The file's number on its disk when cleared.
+    public var fileID: UInt64?
 
     public init(file: URL? = nil, session: String? = nil, entryCount: Int = 0, lastID: Int? = nil, date: Date = .now) {
         self.file = file
@@ -128,6 +134,37 @@ public struct ClearMark: Hashable, Sendable {
         self.entryCount = entryCount
         self.lastID = lastID
         self.date = date
+    }
+
+    /// Clears a file at the end of its last complete line. Stays right when
+    /// only the end of a big file is read, since it doesn't count entries.
+    public init(file: URL?, tail: LogFileTail, date: Date = .now) {
+        self.init(file: file, date: date)
+        byteOffset = tail.lastLineEnd
+        precedingBytes = tail.bytes(before: tail.lastLineEnd, count: 64)
+        fileID = tail.fileID
+    }
+
+    /// The file's log without what the mark hides, or nil when the mark doesn't
+    /// apply (another file, or a new session). `document` is `tail` parsed:
+    /// its metadata and insights stay; its entries are those after the mark.
+    public func apply(to document: LogDocument, tail: LogFileTail, file: URL?, parser: any LogParser) -> LogDocument? {
+        guard let byteOffset else { return apply(to: document, file: file) }
+        guard self.file == file, fileID == nil || tail.fileID == nil || fileID == tail.fileID,
+              byteOffset <= tail.endOffset
+        else { return nil }
+        // Cleared before the part read: everything read came after.
+        guard let after = tail.bytes(from: byteOffset) else { return document }
+        if let precedingBytes, let read = tail.bytes(before: byteOffset, count: precedingBytes.count),
+           read != precedingBytes.suffix(read.count) {
+            return nil   // other bytes there: a new session written over the file
+        }
+        var entries = parser.parse(String(decoding: after, as: UTF8.self)).entries
+        let base = max(0, document.entries.count - entries.count)
+        for index in entries.indices { entries[index].id = base + index }
+        var cleared = document
+        cleared.entries = entries
+        return cleared
     }
 
     /// The log without what the mark hides, or nil when the mark doesn't apply to it.

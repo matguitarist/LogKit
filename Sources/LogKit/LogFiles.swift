@@ -5,25 +5,37 @@ public enum LogFiles {
     /// The last `maxBytes` of a file, without the partial first line a cut leaves.
     /// `truncated` tells the viewer to say that earlier lines were left out.
     public static func readTail(of url: URL, maxBytes: Int = 8 << 20) throws -> (text: String, truncated: Bool) {
+        let tail = try tail(of: url, maxBytes: maxBytes)
+        return (tail.text, tail.truncated)
+    }
+
+    /// The last `maxBytes` of a file as bytes, with where they sit in the file:
+    /// what a Clear remembers, and what `LogFileTail.updated()` reads on from.
+    public static func tail(of url: URL, maxBytes: Int = 8 << 20) throws -> LogFileTail {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let size = try handle.seekToEnd()
         let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
         try handle.seek(toOffset: start)
-        var text = String(decoding: try handle.readToEnd() ?? Data(), as: UTF8.self)
+        var data = try handle.readToEnd() ?? Data()
+        var offset = start
         // By bytes: "\r\n" is one Character, so firstIndex(of: "\n") misses it.
-        if start > 0, let newline = text.utf8.firstIndex(of: 0x0A) {
-            text = String(text[text.utf8.index(after: newline)...])
+        if start > 0, let newline = data.firstIndex(of: 0x0A) {
+            offset += UInt64(newline - data.startIndex + 1)
+            data = Data(data[(newline + 1)...])
         }
-        return (text, start > 0)
+        return LogFileTail(url: url, maxBytes: maxBytes, data: data, startOffset: offset, fileID: fileID(of: url))
     }
 
     /// Reads and parses a log file, or its end when it's bigger than `maxBytes`.
     public static func load(_ url: URL, parser: any LogParser, maxBytes: Int = 8 << 20) throws -> LogDocument {
-        let (text, truncated) = try readTail(of: url, maxBytes: maxBytes)
-        var document = parser.parse(text)
-        document.truncated = truncated
-        return document
+        try tail(of: url, maxBytes: maxBytes).parse(with: parser)
+    }
+
+    /// The file's number on its disk (inode): a log replaced by a new file gets another.
+    static func fileID(of url: URL) -> UInt64? {
+        let path = url.resolvingSymlinksInPath().path(percentEncoded: false)
+        return ((try? FileManager.default.attributesOfItem(atPath: path))?[.systemFileNumber] as? NSNumber)?.uint64Value
     }
 
     /// The date of the file a link points to, for logs like "latest.log" that

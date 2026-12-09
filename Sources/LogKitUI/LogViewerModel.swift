@@ -50,6 +50,7 @@ public final class LogViewerModel {
             guard fileURL != oldValue else { return }
             // Nothing of the old file may show while the new one loads, or when it can't be read.
             fileDocument = nil
+            fileTail = nil
             cleared = nil
             lastModified = nil
             loadError = nil
@@ -74,6 +75,8 @@ public final class LogViewerModel {
     public private(set) var loadError: String?
     public private(set) var lastModified: Date?
     private var fileDocument: LogDocument?
+    /// The bytes `fileDocument` was parsed from, and where they sit in the file.
+    private var fileTail: LogFileTail?
     /// The file's log with Clear applied, and its summary, computed off the main actor.
     private var cleared: (document: LogDocument, summary: LogSummary)?
 
@@ -142,8 +145,8 @@ public final class LogViewerModel {
     public func clear() {
         switch source {
         case .file:
-            guard let fileDocument else { return }
-            clearMark = ClearMark(file: fileURL, session: fileDocument.sessionKey, entryCount: fileDocument.entries.count)
+            guard let fileTail else { return }
+            clearMark = ClearMark(file: fileURL, tail: fileTail)
             Task { await updateCleared() }
         case .store(let store):
             clearMark = ClearMark(lastID: store.entries.last?.id ?? 0)
@@ -161,6 +164,7 @@ public final class LogViewerModel {
         guard let file = fileSource, let url = fileURL else { return }
         guard let modified = LogFiles.modificationDate(of: url) else {
             fileDocument = nil
+            fileTail = nil
             cleared = nil
             loadError = nil
             lastModified = nil
@@ -169,8 +173,12 @@ public final class LogViewerModel {
         guard force || modified != lastModified else { return }
         let parser = file.parser, maxBytes = file.maxBytes
         do {
-            let document = try await Task.detached { try LogFiles.load(url, parser: parser, maxBytes: maxBytes) }.value
+            let (tail, document) = try await Task.detached {
+                let tail = try LogFiles.tail(of: url, maxBytes: maxBytes)
+                return (tail, tail.parse(with: parser))
+            }.value
             guard url == fileURL else { return }   // another file was picked meanwhile
+            fileTail = tail
             fileDocument = document
             lastModified = modified
             loadError = nil
@@ -190,10 +198,10 @@ public final class LogViewerModel {
     }
 
     private func updateCleared() async {
-        guard let fileDocument else { cleared = nil; return }
+        guard let fileDocument, let fileTail, let parser = fileSource?.parser else { cleared = nil; return }
         let mark = clearMark, url = fileURL
         cleared = await Task.detached {
-            let document = mark?.apply(to: fileDocument, file: url) ?? fileDocument
+            let document = mark?.apply(to: fileDocument, tail: fileTail, file: url, parser: parser) ?? fileDocument
             return (document: document, summary: LogSummary(entries: document.entries))
         }.value
     }

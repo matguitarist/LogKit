@@ -113,6 +113,29 @@ struct FilterTests {
         #expect(mark.apply(to: newSession, file: url) == nil)
     }
 
+    @Test("A file's Clear remembers a byte offset: right after more lines, gone for a new session")
+    func clearByOffset() throws {
+        let url = URL(filePath: "/tmp/a.log")
+        let parser = BracketLogParser()
+        let before = Data("[00:00:01 INFO A] one\n[00:00:02 INFO A] two\n".utf8)
+        let tail = LogFileTail(url: url, maxBytes: 1000, data: before, startOffset: 0)
+        let mark = ClearMark(file: url, tail: tail)
+        #expect(mark.byteOffset == UInt64(before.count))
+        let grown = LogFileTail(url: url, maxBytes: 1000, data: before + Data("[00:00:03 INFO A] three\n".utf8), startOffset: 0)
+        let cleared = try #require(mark.apply(to: grown.parse(with: parser), tail: grown, file: url, parser: parser))
+        #expect(cleared.entries.map(\.message) == ["three"])
+        #expect(cleared.entries.map(\.id) == [2])
+        // Read from later on: all of it came after the Clear.
+        let later = LogFileTail(url: url, maxBytes: 10, data: Data("[00:00:09 INFO A] nine\n".utf8), startOffset: 500)
+        #expect(mark.apply(to: later.parse(with: parser), tail: later, file: url, parser: parser)?.entries.count == 1)
+        // Shorter than the mark, or other bytes before it: a new session.
+        let short = LogFileTail(url: url, maxBytes: 1000, data: Data("[00:00:01 INFO A] x\n".utf8), startOffset: 0)
+        #expect(mark.apply(to: short.parse(with: parser), tail: short, file: url, parser: parser) == nil)
+        let other = LogFileTail(url: url, maxBytes: 1000, data: Data(repeating: 0x41, count: before.count) + Data("\n".utf8), startOffset: 0)
+        #expect(mark.apply(to: other.parse(with: parser), tail: other, file: url, parser: parser) == nil)
+        #expect(mark.apply(to: grown.parse(with: parser), tail: grown, file: URL(filePath: "/tmp/b.log"), parser: parser) == nil)
+    }
+
     @Test("Clear for a store hides by id")
     func clearByID() throws {
         let mark = ClearMark(lastID: 2)

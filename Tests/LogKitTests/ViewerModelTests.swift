@@ -52,6 +52,32 @@ struct ViewerModelTests {
         #expect(model.hiddenCount == 1)
     }
 
+    @Test("Clear still hides the same messages once a big file is read from its end only")
+    func clearBigFile() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: "big.log")
+        try (0..<100).map { "[00:00:00 INFO A] line \($0)\n" }.joined().write(to: url, atomically: false, encoding: .utf8)
+        let model = LogViewerModel(file: LogFileSource(files: [.init("Big", url: url)], parser: BracketLogParser(), maxBytes: 300))
+        await model.reload()
+        #expect(model.document?.truncated == true)
+        model.clear()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(model.document?.entries.isEmpty == true)
+        // More lines: the part read now starts later, with another first message.
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("[00:00:01 INFO A] new 1\n[00:00:02 INFO A] new 2\n".utf8))
+        try handle.close()
+        await model.reload()
+        #expect(model.document?.entries.map(\.message) == ["new 1", "new 2"])
+
+        // A new session written over the file shows in full.
+        try "[00:00:03 INFO A] fresh\n".write(to: url, atomically: false, encoding: .utf8)
+        await model.reload()
+        #expect(model.document?.entries.map(\.message) == ["fresh"])
+    }
+
     @Test("Newest first shows the latest message at the top")
     func newestFirst() async throws {
         let store = LogStore()
