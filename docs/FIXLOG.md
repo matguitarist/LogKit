@@ -1,5 +1,12 @@
 # Fix log
 
+## 2026-12-09 Copy Log File did nothing on some logs
+
+Symptom: Copy Log File left the pasteboard unchanged for a log with Latin-1 or Windows bytes, and froze the window on a big file.
+Cause: the viewer read the whole file on the main actor with `String(contentsOf:encoding: .utf8)`, which fails on any byte that isn't UTF-8, behind `try?`.
+Fix: Copy Log File reads with `LogFiles.readTail` off the main actor, up to the source's `maxBytes` (8 MB), with odd bytes replaced as the viewer shows them, and shows an alert when the file can't be read.
+Rule: read files people pick or apps write off the main actor, with a size limit and a lossy decoding; strict UTF-8 is for files the app wrote itself.
+
 ## 2026-12-09 ⌘C did nothing on selected rows
 
 Symptom: selecting rows and pressing ⌘C left the pasteboard as it was, though the README promises "Copy selected lines"; only the context menu's Copy worked.

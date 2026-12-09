@@ -244,6 +244,20 @@ struct FileTests {
         #expect(whole.parse(with: BracketLogParser()).entries.map(\.message) == ["fresh"])
     }
 
+    @Test("Copy Log File reads text that isn't UTF-8, and only the end of a big file")
+    func copyText() throws {
+        let url = try temporaryFolder().appending(path: "latin1.log")
+        try Data([0x63, 0x61, 0x66, 0xE9, 0x0A]).write(to: url)   // "café" in Latin-1
+        #expect((try? String(contentsOf: url, encoding: .utf8)) == nil)   // what Copy Log File used, and failed on
+        let (text, truncated) = try LogFiles.readTail(of: url, maxBytes: 100)
+        #expect(text.hasPrefix("caf"))
+        #expect(!truncated)
+        let big = url.deletingLastPathComponent().appending(path: "big.log")
+        try (0..<100).map { "line \($0)\n" }.joined().write(to: big, atomically: true, encoding: .utf8)
+        let end = try LogFiles.readTail(of: big, maxBytes: 50)
+        #expect(end.truncated && end.text.hasSuffix("line 99\n") && end.text.utf8.count <= 50)
+    }
+
     @Test("Sessions: newest first, filtered by prefix and extension")
     func sessions() throws {
         let folder = try temporaryFolder()

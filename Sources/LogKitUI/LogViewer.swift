@@ -430,9 +430,7 @@ public struct LogViewer: View {
                 Button(String(localized: "Copy Shown Messages", bundle: .module)) { copy(LogDocument.text(of: model.shownEntries)) }
                     .keyboardShortcut("c", modifiers: [.command, .shift])
                 if let url = logFileURL {
-                    Button(String(localized: "Copy Log File", bundle: .module)) {
-                        if let text = try? String(contentsOf: url, encoding: .utf8) { copy(text) }
-                    }
+                    Button(String(localized: "Copy Log File", bundle: .module)) { copyFile(url) }
                     Button(String(localized: "Export Log…", bundle: .module)) { export(url) }
                     Button(String(localized: "Show in Finder", bundle: .module)) {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -486,6 +484,20 @@ public struct LogViewer: View {
             try LogFiles.export(url, to: destination)
         } catch {
             NSAlert(error: error).runModal()
+        }
+    }
+
+    /// The file's text (its end when it's bigger than the viewer reads), read
+    /// off the main actor; text that isn't UTF-8 is copied with its odd bytes replaced.
+    private func copyFile(_ url: URL) {
+        let maxBytes = model.fileSource?.maxBytes ?? 8 << 20
+        Task {
+            do {
+                let (text, _) = try await Task.detached { try LogFiles.readTail(of: url, maxBytes: maxBytes) }.value
+                copy(text)
+            } catch {
+                NSAlert(error: error).runModal()
+            }
         }
     }
 
