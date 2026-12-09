@@ -78,6 +78,59 @@ struct ViewerModelTests {
         #expect(model.document?.entries.map(\.message) == ["fresh"])
     }
 
+    @Test("What the viewer shows follows the log, the filter, Clear and the order")
+    func shownFollowsChanges() async throws {
+        let store = LogStore()
+        let model = LogViewerModel(store: store)
+        store.post(.info, "a", source: "App")
+        store.post(.warning, "b", source: "Dolphin")
+        for _ in 0..<50 where store.entries.count < 2 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(model.shownEntries.map(\.message) == ["a", "b"])
+        #expect(model.summary.counts[.warning] == 1)
+        model.filter.source = "Dolphin"
+        #expect(model.shownEntries.map(\.message) == ["b"])
+        model.filter.source = nil
+        store.post(.warning, "b", source: "Dolphin")
+        store.post(.error, "c", source: "App")
+        for _ in 0..<50 where store.entries.count < 3 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(model.shownEntries.map(\.message) == ["a", "b", "c"])
+        #expect(model.shownEntries[1].repeats == 2)
+        #expect(model.summary.counts[.warning] == 2)
+        model.newestFirst = true
+        #expect(model.shownEntries.map(\.message) == ["c", "b", "a"])
+        model.clear()
+        #expect(model.shownEntries.isEmpty)
+        #expect(model.summary.counts.isEmpty)
+        #expect(model.hiddenCount == 3)
+        store.metadata = [LogMetadata("v1", symbol: "tag")]
+        #expect(model.document?.metadata.first?.label == "v1")
+        model.showAll()
+        #expect(model.shownEntries.count == 3)
+
+        // The same rows, computed off the main actor for the view.
+        model.filter.levels = [.error]
+        await model.updateDisplay()
+        #expect(model.displayed?.entries.map(\.message) == ["c"])
+        #expect(model.displayed?.summary.counts[.warning] == 2)
+    }
+
+    @Test("A file's rows and summary follow a reload")
+    func fileShownFollowsReload() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: "a.log")
+        try "[00:00:01 WARN A] one\n".write(to: url, atomically: false, encoding: .utf8)
+        let model = LogViewerModel(file: LogFileSource(files: [.init("A", url: url)], parser: BracketLogParser()))
+        await model.reload()
+        #expect(model.shownEntries.map(\.message) == ["one"])
+        try "[00:00:01 WARN A] one\n[00:00:02 ERROR B] two\n".write(to: url, atomically: false, encoding: .utf8)
+        await model.reload()
+        #expect(model.shownEntries.map(\.message) == ["one", "two"])
+        #expect(model.summary.problems.map(\.source) == ["B", "A"])
+        await model.updateDisplay()
+        #expect(model.displayed?.entries.count == 2)
+    }
+
     @Test("Newest first shows the latest message at the top")
     func newestFirst() async throws {
         let store = LogStore()

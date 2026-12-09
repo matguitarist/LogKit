@@ -126,19 +126,23 @@ public struct LogViewer: View {
             .task(id: model.fileURL) {
                 if model.fileSource != nil { await model.watch() }
             }
+            .task(id: model.viewKey) { await model.updateDisplay() }
     }
 
     @ViewBuilder
     private var content: some View {
         if let document = model.document {
-            let summary = model.summary
+            // Filtered and counted off the main actor; the first time, here.
+            let displayed = model.displayed
+            let entries = displayed?.entries ?? model.shownEntries
+            let summary = displayed?.summary ?? model.summary
             VStack(spacing: 0) {
                 if let banner = options.banner { banner(document) }
                 InsightsPanel(insights: document.insights, title: options.insightsTitle, expanded: $insightsExpanded,
                               actions: options.insightActions, showSource: { model.filter.source = $0 })
-                header(document, summary: summary)
+                header(document, summary: summary, shown: entries.count)
                 Divider()
-                entryList(document)
+                entryList(document, entries: entries)
             }
         } else {
             ContentUnavailableView {
@@ -156,7 +160,7 @@ public struct LogViewer: View {
 
     // MARK: Header
 
-    private func header(_ document: LogDocument, summary: LogSummary) -> some View {
+    private func header(_ document: LogDocument, summary: LogSummary, shown: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 14) {
                 // With an inspector open there's little room: the facts
@@ -210,7 +214,7 @@ public struct LogViewer: View {
                     .help(model.filter.repeatLimit.map {
                         String(localized: "Show a message logged again and again once, and hide messages logged more than \($0) times", bundle: .module)
                     } ?? String(localized: "Show a message logged again and again once, with how many times", bundle: .module))
-                shownCount(document)
+                shownCount(document, shown: shown)
             }
             .fixedSize(horizontal: false, vertical: true)
 
@@ -260,10 +264,10 @@ public struct LogViewer: View {
 
     /// "1,204 messages", or "12 of 1,204 messages" with a way back when a filter hides some.
     @ViewBuilder
-    private func shownCount(_ document: LogDocument) -> some View {
+    private func shownCount(_ document: LogDocument, shown: Int) -> some View {
         let total = document.entries.count
         if model.filter.narrows(model.defaultFilter) {
-            Text(String(localized: "\(model.shownEntries.count) of \(total) messages", bundle: .module))
+            Text(String(localized: "\(shown) of \(total) messages", bundle: .module))
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize()
             Button(String(localized: "Show All Messages", bundle: .module)) {
                 model.filter = model.filter.reset(to: model.defaultFilter)
@@ -318,9 +322,8 @@ public struct LogViewer: View {
 
     // MARK: Messages
 
-    private func entryList(_ document: LogDocument) -> some View {
-        let entries = model.shownEntries
-        return ScrollViewReader { proxy in
+    private func entryList(_ document: LogDocument, entries: [LogEntry]) -> some View {
+        ScrollViewReader { proxy in
             List(entries, selection: $model.selection) { entry in
                 LogRow(entry: entry, sourceColor: options.sourceColor(entry.source)) { model.filter.source = $0 }
                     .listRowBackground(entry.isProblem ? entry.level.color.opacity(0.08) : Color.clear)
@@ -357,7 +360,7 @@ public struct LogViewer: View {
                     }
                 }
             }
-            .onChange(of: document.entries.last?.id) {
+            .onChange(of: model.newestFirst ? entries.first?.id : entries.last?.id) {
                 guard model.followLive else { return }
                 if model.newestFirst {
                     if let first = entries.first { proxy.scrollTo(first.id, anchor: .top) }

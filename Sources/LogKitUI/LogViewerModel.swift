@@ -78,7 +78,31 @@ public final class LogViewerModel {
     /// The bytes `fileDocument` was parsed from, and where they sit in the file.
     private var fileTail: LogFileTail?
     /// The file's log with Clear applied, and its summary, computed off the main actor.
-    private var cleared: (document: LogDocument, summary: LogSummary)?
+    private var cleared: (document: LogDocument, summary: LogSummary)? {
+        didSet { fileRevision &+= 1 }
+    }
+    private var fileRevision = 0
+
+    /// What the rows depend on: the log's revision, Clear, the filter and the order.
+    struct ViewKey: Hashable, Sendable {
+        var revision: Int
+        var clearMark: ClearMark?
+        var filter: LogFilter
+        var newestFirst: Bool
+    }
+
+    /// The rows and summary the view shows, computed off the main actor by
+    /// `updateDisplay()`. A step behind `viewKey` until that's done.
+    struct Displayed: Sendable {
+        var key: ViewKey
+        var entries: [LogEntry]
+        var summary: LogSummary
+    }
+    private(set) var displayed: Displayed?
+
+    @ObservationIgnored private var shownCache: (key: ViewKey, entries: [LogEntry])?
+    /// A store's log with Clear applied, and its summary, by the store's revision and the mark.
+    @ObservationIgnored private var storeCache: (revision: Int, mark: ClearMark?, document: LogDocument?, summary: LogSummary)?
 
     public init(file: LogFileSource) {
         source = .file(file)
@@ -95,27 +119,79 @@ public final class LogViewerModel {
     public var document: LogDocument? {
         switch source {
         case .file: return cleared?.document
-        case .store(let store):
-            // Nothing logged yet: the viewer shows the app's empty state, not "No Matching Messages".
-            guard !store.entries.isEmpty || clearMark != nil else { return nil }
-            let document = store.document
-            return clearMark?.apply(to: document, file: nil) ?? document
+        case .store(let store): return storeState(store).document
         }
     }
 
     public var summary: LogSummary {
         switch source {
         case .file: return cleared?.summary ?? LogSummary(entries: [])
-        case .store: return LogSummary(entries: document?.entries ?? [])
+        case .store(let store): return storeState(store).summary
         }
+    }
+
+    private func storeState(_ store: LogStore) -> (document: LogDocument?, summary: LogSummary) {
+        if let storeCache, storeCache.revision == store.revision, storeCache.mark == clearMark {
+            return (storeCache.document, storeCache.summary)
+        }
+        var document: LogDocument?
+        // Nothing logged yet: the viewer shows the app's empty state, not "No Matching Messages".
+        if !store.entries.isEmpty || clearMark != nil {
+            let whole = store.document
+            document = clearMark?.apply(to: whole, file: nil) ?? whole
+        }
+        let summary = LogSummary(entries: document?.entries ?? [])
+        storeCache = (store.revision, clearMark, document, summary)
+        return (document, summary)
+    }
+
+    var viewKey: ViewKey {
+        let revision: Int
+        switch source {
+        case .file: revision = fileRevision
+        case .store(let store): revision = store.revision
+        }
+        return ViewKey(revision: revision, clearMark: clearMark, filter: filter, newestFirst: newestFirst)
+    }
+
+    /// Computes the rows and summary for the view off the main actor; the
+    /// view runs it whenever `viewKey` changes.
+    func updateDisplay() async {
+        let key = viewKey
+        guard displayed?.key != key else { return }
+        let entries: [LogEntry], summary: LogSummary?, hideUpTo: Int?
+        switch source {
+        case .file:
+            entries = cleared?.document.entries ?? []
+            summary = cleared?.summary
+            hideUpTo = nil
+        case .store(let store):
+            entries = store.entries
+            summary = nil
+            hideUpTo = clearMark?.lastID
+        }
+        let filter = filter, newestFirst = newestFirst
+        let result = await Task.detached {
+            let kept = hideUpTo.map { last in entries.filter { $0.id > last } } ?? entries
+            let shown = filter.apply(to: kept)
+            return Displayed(key: key, entries: newestFirst ? shown.reversed() : shown,
+                             summary: summary ?? LogSummary(entries: kept))
+        }.value
+        guard viewKey == key else { return }   // changed meanwhile: the next run takes over
+        displayed = result
+        shownCache = (key, result.entries)
     }
 
     /// The newest message at the top, for a log people read from the latest
     /// event back (an activity log). Follow Live then keeps the top in view.
     public var newestFirst = false
     public var shownEntries: [LogEntry] {
+        let key = viewKey
+        if let shownCache, shownCache.key == key { return shownCache.entries }
         let shown = filter.apply(to: document?.entries ?? [])
-        return newestFirst ? shown.reversed() : shown
+        let entries = newestFirst ? shown.reversed() : shown
+        shownCache = (key, entries)
+        return entries
     }
 
     /// The selected rows as text, in the order shown: what ⌘C and Copy put on the pasteboard.
@@ -126,10 +202,10 @@ public final class LogViewerModel {
 
     /// Messages hidden by Clear, for the header.
     public var hiddenCount: Int {
-        guard let clearMark else { return 0 }
+        guard clearMark != nil else { return 0 }
         switch source {
         case .file: return max(0, (fileDocument?.entries.count ?? 0) - (cleared?.document.entries.count ?? 0))
-        case .store(let store): return store.entries.filter { $0.id <= (clearMark.lastID ?? 0) }.count
+        case .store(let store): return max(0, store.entries.count - (document?.entries.count ?? 0))
         }
     }
 

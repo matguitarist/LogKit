@@ -11,11 +11,19 @@ import Observation
 @Observable
 @MainActor
 public final class LogStore {
-    public private(set) var entries: [LogEntry] = []
+    public private(set) var entries: [LogEntry] = [] {
+        didSet { revision &+= 1 }
+    }
     /// Facts for the viewer's header ("nginx:1.27", "Up 3 hours").
-    public var metadata: [LogMetadata] = []
+    public var metadata: [LogMetadata] = [] {
+        didSet { revision &+= 1 }
+    }
     /// Findings in plain words, shown above the messages.
-    public var insights: [LogInsight] = []
+    public var insights: [LogInsight] = [] {
+        didSet { revision &+= 1 }
+    }
+    /// Grows with every change of `document`: what the viewer caches its rows by.
+    public private(set) var revision = 0
     public nonisolated let fileURL: URL?
     public nonisolated let limit: Int
 
