@@ -1,5 +1,12 @@
 # Fix log
 
+## 2026-12-09 One huge line erased the previous session's log
+
+Symptom: after a tool printed one line bigger than `maxFileBytes` at the start of a session, `<App>.previous.log` was empty.
+Cause: `LogFileWriter` rotated whenever size + line > limit, even with an empty file, moving that empty file over `.previous.log`.
+Fix: rotate only when the current file holds something.
+Rule: before rotating or replacing a file, check that the move keeps more than it throws away.
+
 ## 2026-12-09 The log file lost repeats, level changes and details
 
 Symptom: `LogStore`'s file showed "slow" once where the viewer showed "slow ×40", an error logged right after a warning with the same text was missing, and no detail ever reached the file.

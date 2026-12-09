@@ -272,6 +272,20 @@ struct StoreTests {
         #expect(FileManager.default.fileExists(atPath: folder.appending(path: "App.previous.log").path(percentEncoded: false)))
     }
 
+    @Test("One line bigger than the limit doesn't rotate an empty file over the previous one")
+    @MainActor
+    func hugeLine() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let previous = folder.appending(path: "App.previous.log")
+        try "earlier session\n".write(to: previous, atomically: true, encoding: .utf8)
+        let store = LogStore(fileURL: folder.appending(path: "App.log"), maxFileBytes: 200)
+        store.post(.info, String(repeating: "x", count: 300), source: "App")
+        store.flushFile()
+        #expect(try String(contentsOf: previous, encoding: .utf8) == "earlier session\n")
+        #expect(try LogFiles.load(folder.appending(path: "App.log"), parser: LogKitFormat.parser).entries.count == 1)
+    }
+
     @Test("Memory keeps the newest entries only")
     @MainActor
     func limit() async throws {

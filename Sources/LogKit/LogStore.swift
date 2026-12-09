@@ -181,7 +181,8 @@ final class LogFileWriter: @unchecked Sendable {
     private func append(_ line: String) {
         let data = Data((line + "\n").utf8)
         if handle == nil { open() }
-        if size + data.count > maxBytes { rotate() }
+        // An empty file stays: rotating it would only replace the previous session with nothing.
+        if size > 0, size + data.count > maxBytes { rotate() }
         guard let handle else { return }
         do {
             try handle.write(contentsOf: data)
