@@ -46,7 +46,15 @@ public final class LogViewerModel {
     public let source: Source
     /// The file shown, for a file source.
     public var fileURL: URL? {
-        didSet { if fileURL != oldValue { fileDocument = nil; lastModified = nil } }
+        didSet {
+            guard fileURL != oldValue else { return }
+            // Nothing of the old file may show while the new one loads, or when it can't be read.
+            fileDocument = nil
+            cleared = nil
+            lastModified = nil
+            loadError = nil
+            clearMark = nil
+        }
     }
     public var filter = LogFilter()
     /// What "Show All Messages" goes back to. An app that starts with some

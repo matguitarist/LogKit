@@ -18,6 +18,27 @@ struct ViewerModelTests {
         #expect(model.document?.entries.isEmpty == true)
     }
 
+    @Test("Picking another file stops showing the old file's messages, even when the new one can't be read")
+    func switchToUnreadableFile() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let first = folder.appending(path: "a.log")
+        try "[00:00:01 INFO A] one\n[00:00:02 INFO A] two\n".write(to: first, atomically: true, encoding: .utf8)
+        let model = LogViewerModel(file: LogFileSource(files: [.init("A", url: first)], parser: BracketLogParser()))
+        await model.reload()
+        #expect(model.document?.entries.count == 2)
+        model.clear()
+        #expect(model.clearMark != nil)
+        let unreadable = folder.appending(path: "folder.log")   // a folder: it has a date but can't be read
+        try FileManager.default.createDirectory(at: unreadable, withIntermediateDirectories: true)
+        model.fileURL = unreadable
+        #expect(model.document == nil)
+        #expect(model.clearMark == nil)
+        await model.reload()
+        #expect(model.document == nil)
+        #expect(model.loadError != nil)
+    }
+
     @Test("Newest first shows the latest message at the top")
     func newestFirst() async throws {
         let store = LogStore()
