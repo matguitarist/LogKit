@@ -1,5 +1,12 @@
 # Fix log
 
+## 2026-12-09 The "—" problem chip showed nothing
+
+Symptom: a log whose problems have no source showed a "— (3)" chip; clicking it gave "No Matching Messages".
+Cause: `LogSummary` stored the display name "—" as `Problem.source`, and the chip filtered on that name, which no entry has.
+Fix: `Problem.source` is the entries' real source ("" when none); the new `Problem.title` gives "—" for the view.
+Rule: keep the value a filter matches apart from the text shown for it; never put a placeholder into a field used as a key.
+
 ## 2026-12-09 Clear stopped working on a big log file
 
 Symptom: on a log over 8 MB (read from its end only), Clear worked until the next message, then every earlier message came back.

@@ -199,7 +199,7 @@ public struct LogViewer: View {
                     Button {
                         model.filter.source = nil
                     } label: {
-                        Label(String(localized: "Source: \(source)", bundle: .module), systemImage: "xmark.circle.fill")
+                        Label(String(localized: "Source: \(source.isEmpty ? "—" : source)", bundle: .module), systemImage: "xmark.circle.fill")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -304,7 +304,7 @@ public struct LogViewer: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: problem.worst.symbol)
-                Text(verbatim: "\(problem.source) (\(problem.count))")
+                Text(verbatim: "\(problem.title) (\(problem.count))")
             }
             .font(.callout)
             .padding(.horizontal, 12)
@@ -313,7 +313,7 @@ public struct LogViewer: View {
             .foregroundStyle(problem.worst.color)
         }
         .buttonStyle(.plain)
-        .help(String(localized: "Show only \(problem.source)", bundle: .module))
+        .help(String(localized: "Show only \(problem.title)", bundle: .module))
     }
 
     // MARK: Messages

@@ -76,9 +76,13 @@ public struct LogFilter: Hashable, Sendable {
 /// Counts and problems for the viewer's header, computed once per change of the log.
 public struct LogSummary: Sendable {
     public struct Problem: Hashable, Sendable {
+        /// The entries' source, "" for messages without one: what the filter matches.
         public var source: String
         public var worst: LogLevel
         public var count: Int
+
+        /// The name to show: the source, or "—" for messages without one.
+        public var title: String { source.isEmpty ? "—" : source }
     }
 
     public var counts: [LogLevel: Int]
@@ -89,7 +93,7 @@ public struct LogSummary: Sendable {
 
     /// True when the problems name at least one source. A log without
     /// sources has only "—", which says no more than the level chips.
-    public var problemsHaveSources: Bool { problems.contains { $0.source != "—" } }
+    public var problemsHaveSources: Bool { problems.contains { !$0.source.isEmpty } }
 
     public init(entries: [LogEntry]) {
         var counts: [LogLevel: Int] = [:]
@@ -105,8 +109,8 @@ public struct LogSummary: Sendable {
         }
         self.counts = counts
         self.problems = problems
-            .map { Problem(source: $0.key.isEmpty ? "—" : $0.key, worst: $0.value.worst, count: $0.value.count) }
-            .sorted { ($0.worst, $0.count, $1.source) > ($1.worst, $1.count, $0.source) }
+            .map { Problem(source: $0.key, worst: $0.value.worst, count: $0.value.count) }
+            .sorted { ($0.worst, $0.count, $1.title) > ($1.worst, $1.count, $0.title) }
         self.sources = sources.filter { !$0.key.isEmpty }.sorted { ($0.value, $1.key) > ($1.value, $0.key) }.map(\.key)
     }
 }

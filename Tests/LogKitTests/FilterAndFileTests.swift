@@ -68,6 +68,16 @@ struct FilterTests {
         #expect(summary.sources.first == "App")
     }
 
+    @Test("A problem without a source is named \"—\" but filters on the empty source, so its chip shows its messages")
+    func sourcelessProblem() throws {
+        let entries = [LogEntry(id: 0, level: .error, source: "", message: "x"), entry(1, .warning, "Dolphin", "slow")]
+        let problem = try #require(LogSummary(entries: entries).problems.first { $0.title == "—" })
+        #expect(problem.source == "")
+        #expect(LogFilter(source: problem.source).apply(to: entries).map(\.id) == [0])
+        #expect(LogSummary(entries: entries).problemsHaveSources)
+        #expect(!LogSummary(entries: [entries[0]]).problemsHaveSources)
+    }
+
     @Test("A filter narrows by level, source or search, not by folding repeats; reset goes back to the start")
     func narrowAndReset() {
         let start = LogFilter(levels: [.info, .warning, .error, .critical])
