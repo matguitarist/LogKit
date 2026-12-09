@@ -32,6 +32,25 @@ public enum LogFiles {
         try tail(of: url, maxBytes: maxBytes).parse(with: parser)
     }
 
+    /// Copies a log to `destination`, replacing what's there only once the copy
+    /// is complete: on failure the destination is left as it was and the error says why.
+    public static func export(_ url: URL, to destination: URL) throws {
+        let manager = FileManager.default
+        let staging = destination.deletingLastPathComponent()
+            .appending(path: ".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+        try manager.copyItem(at: url.resolvingSymlinksInPath(), to: staging)
+        do {
+            if manager.fileExists(atPath: destination.path(percentEncoded: false)) {
+                _ = try manager.replaceItemAt(destination, withItemAt: staging)
+            } else {
+                try manager.moveItem(at: staging, to: destination)
+            }
+        } catch {
+            try? manager.removeItem(at: staging)
+            throw error
+        }
+    }
+
     /// The file's number on its disk (inode): a log replaced by a new file gets another.
     static func fileID(of url: URL) -> UInt64? {
         let path = url.resolvingSymlinksInPath().path(percentEncoded: false)

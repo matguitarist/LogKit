@@ -475,8 +475,11 @@ public struct LogViewer: View {
         panel.nameFieldStringValue = url.lastPathComponent
         panel.allowedContentTypes = [.plainText, .log]
         guard panel.runModal() == .OK, let destination = panel.url else { return }
-        try? FileManager.default.removeItem(at: destination)
-        try? FileManager.default.copyItem(at: url, to: destination)
+        do {
+            try LogFiles.export(url, to: destination)
+        } catch {
+            NSAlert(error: error).runModal()
+        }
     }
 
     private func copy(_ text: String) {

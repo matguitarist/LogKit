@@ -1,5 +1,12 @@
 # Fix log
 
+## 2026-12-09 Export Log could delete the file it was asked to replace
+
+Symptom: Export Log… over an existing file whose copy then failed (a read error, a full disk) left nothing at the destination and said nothing.
+Cause: the viewer removed the destination first, then copied, with `try?` on both.
+Fix: `LogFiles.export(_:to:)` copies to a hidden file beside the destination and swaps it in with `replaceItemAt`; the viewer shows the error in an alert.
+Rule: replace a file by writing the new one next to it and swapping, never by deleting first; and never `try?` a step the person is waiting on.
+
 ## 2026-12-09 One huge line erased the previous session's log
 
 Symptom: after a tool printed one line bigger than `maxFileBytes` at the start of a session, `<App>.previous.log` was empty.

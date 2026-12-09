@@ -193,6 +193,21 @@ struct FileTests {
         #expect(whole.entries.count == 1000)
     }
 
+    @Test("Export replaces the destination only once the copy worked, and says why it failed")
+    func export() throws {
+        let folder = try temporaryFolder()
+        let log = folder.appending(path: "App.log"), destination = folder.appending(path: "Export.log")
+        try "new".write(to: log, atomically: true, encoding: .utf8)
+        try "old".write(to: destination, atomically: true, encoding: .utf8)
+        try LogFiles.export(log, to: destination)
+        #expect(try String(contentsOf: destination, encoding: .utf8) == "new")
+        #expect(throws: (any Error).self) { try LogFiles.export(folder.appending(path: "missing.log"), to: destination) }
+        #expect(try String(contentsOf: destination, encoding: .utf8) == "new")
+        let fresh = folder.appending(path: "Fresh.log")
+        try LogFiles.export(log, to: fresh)
+        #expect(try String(contentsOf: fresh, encoding: .utf8) == "new")
+    }
+
     @Test("Sessions: newest first, filtered by prefix and extension")
     func sessions() throws {
         let folder = try temporaryFolder()
