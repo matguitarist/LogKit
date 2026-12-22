@@ -29,7 +29,7 @@ public struct LogFileSource: Sendable {
         self.folder = folder
         self.sessionPrefix = sessionPrefix
         self.parser = parser
-        self.maxBytes = maxBytes
+        self.maxBytes = max(0, maxBytes)
     }
 }
 
@@ -49,10 +49,14 @@ public final class LogViewerModel {
         didSet {
             guard fileURL != oldValue else { return }
             // Nothing of the old file may show while the new one loads, or when it can't be read.
+            fileLoadRevision &+= 1
             fileDocument = nil
             fileTail = nil
             cleared = nil
+            displayed = nil
+            shownCache = nil
             lastModified = nil
+            lastFileStamp = nil
             loadError = nil
             clearMark = nil
         }
@@ -74,9 +78,11 @@ public final class LogViewerModel {
     public private(set) var clearMark: ClearMark?
     public private(set) var loadError: String?
     public private(set) var lastModified: Date?
+    private var lastFileStamp: LogFileStamp?
     private var fileDocument: LogDocument?
     /// The bytes `fileDocument` was parsed from, and where they sit in the file.
     private var fileTail: LogFileTail?
+    private var fileLoadRevision = 0
     /// The file's log with Clear applied, and its summary, computed off the main actor.
     private var cleared: (document: LogDocument, summary: LogSummary)? {
         didSet { fileRevision &+= 1 }
@@ -91,14 +97,26 @@ public final class LogViewerModel {
         var newestFirst: Bool
     }
 
-    /// The rows and summary the view shows, computed off the main actor by
+    /// The rows, counts and summary the view shows, computed off the main actor by
     /// `updateDisplay()`. A step behind `viewKey` until that's done.
     struct Displayed: Sendable {
         var key: ViewKey
         var entries: [LogEntry]
         var summary: LogSummary
+        var totalCount: Int
+        var hiddenCount: Int
+        var keptEntries: [LogEntry]
+        var hasProblems: Bool
+        var hasEntries: Bool { totalCount > 0 }
     }
     private(set) var displayed: Displayed?
+
+    struct ScrollRequest: Equatable, Sendable {
+        var entryID: LogEntry.ID
+        var token: Int
+    }
+    private(set) var scrollRequest: ScrollRequest?
+    private var scrollToken = 0
 
     @ObservationIgnored private var shownCache: (key: ViewKey, entries: [LogEntry])?
     /// A store's log with Clear applied, and its summary, by the store's revision and the mark.
@@ -114,6 +132,65 @@ public final class LogViewerModel {
     }
 
     // MARK: What the viewer shows
+
+    /// True when there is a log to display (without synchronously filtering or summarizing a store).
+    var hasLog: Bool {
+        switch source {
+        case .file: return cleared != nil
+        case .store(let store): return !store.entries.isEmpty || clearMark != nil
+        }
+    }
+
+    /// True when at least one un-cleared entry exists, computed in O(1) on `@MainActor`.
+    var hasEntriesForClear: Bool {
+        let rev = currentRevision
+        if let displayed, displayed.key.revision == rev, displayed.key.clearMark == clearMark {
+            return displayed.hasEntries
+        }
+        switch source {
+        case .file:
+            return !(cleared?.document.entries.isEmpty ?? true)
+        case .store(let store):
+            guard let lastID = clearMark?.lastID else { return !store.entries.isEmpty }
+            return (store.entries.last?.id ?? 0) > lastID
+        }
+    }
+
+    var headerMetadata: [LogMetadata] {
+        switch source {
+        case .file: return cleared?.document.metadata ?? []
+        case .store(let store): return store.metadata
+        }
+    }
+
+    var headerInsights: [LogInsight] {
+        switch source {
+        case .file: return cleared?.document.insights ?? []
+        case .store(let store): return store.insights
+        }
+    }
+
+    var isTruncated: Bool {
+        switch source {
+        case .file: return cleared?.document.truncated ?? false
+        case .store: return false
+        }
+    }
+
+    var logStore: LogStore? {
+        if case .store(let store) = source { return store }
+        return nil
+    }
+
+    /// Document assembled from already-computed off-main data for view banners.
+    var bannerDocument: LogDocument {
+        switch source {
+        case .file:
+            return cleared?.document ?? LogDocument()
+        case .store(let store):
+            return LogDocument(entries: displayed?.keptEntries ?? [], metadata: store.metadata, insights: store.insights)
+        }
+    }
 
     /// The log with Clear applied, or nil when there's no log yet.
     public var document: LogDocument? {
@@ -145,41 +222,87 @@ public final class LogViewerModel {
         return (document, summary)
     }
 
-    var viewKey: ViewKey {
-        let revision: Int
+    private var currentRevision: Int {
         switch source {
-        case .file: revision = fileRevision
-        case .store(let store): revision = store.revision
+        case .file: return fileRevision
+        case .store(let store): return store.revision
         }
-        return ViewKey(revision: revision, clearMark: clearMark, filter: filter, newestFirst: newestFirst)
+    }
+
+    var viewKey: ViewKey {
+        ViewKey(revision: currentRevision, clearMark: clearMark, filter: filter, newestFirst: newestFirst)
     }
 
     /// Computes the rows and summary for the view off the main actor; the
     /// view runs it whenever `viewKey` changes.
-    func updateDisplay() async {
+    func updateDisplay(debounced: Bool = false) async {
         let key = viewKey
         guard displayed?.key != key else { return }
-        let entries: [LogEntry], summary: LogSummary?, hideUpTo: Int?
+        if debounced,
+           let previous = displayed,
+           previous.key.revision == key.revision,
+           previous.key.clearMark == key.clearMark,
+           previous.key.newestFirst == key.newestFirst,
+           previous.key.filter.levels == key.filter.levels,
+           previous.key.filter.source == key.filter.source,
+           previous.key.filter.collapseRepeats == key.filter.collapseRepeats,
+           previous.key.filter.repeatLimit == key.filter.repeatLimit,
+           previous.key.filter.useRegex == key.filter.useRegex,
+           previous.key.filter.query != key.filter.query,
+           !key.filter.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, viewKey == key else { return }
+        }
+
+        let entries: [LogEntry], summary: LogSummary?, hideUpTo: Int?, rawCount: Int
         switch source {
         case .file:
             entries = cleared?.document.entries ?? []
             summary = cleared?.summary
             hideUpTo = nil
+            rawCount = fileDocument?.entries.count ?? entries.count
         case .store(let store):
             entries = store.entries
             summary = nil
             hideUpTo = clearMark?.lastID
+            rawCount = entries.count
         }
-        let filter = filter, newestFirst = newestFirst
-        let result = await Task.detached {
-            let kept = hideUpTo.map { last in entries.filter { $0.id > last } } ?? entries
+        let filter = key.filter, newestFirst = key.newestFirst
+        let hasClearMark = key.clearMark != nil
+        let worker = Task.detached { () -> Displayed? in
+            if Task.isCancelled { return nil }
+            let kept: [LogEntry]
+            if let last = hideUpTo {
+                kept = entries.filter { $0.id > last }
+            } else {
+                kept = entries
+            }
+            if Task.isCancelled { return nil }
             let shown = filter.apply(to: kept)
-            return Displayed(key: key, entries: newestFirst ? shown.reversed() : shown,
-                             summary: summary ?? LogSummary(entries: kept))
-        }.value
-        guard viewKey == key else { return }   // changed meanwhile: the next run takes over
+            if Task.isCancelled { return nil }
+            let ordered = newestFirst ? shown.reversed() : shown
+            let computedSummary = summary ?? LogSummary(entries: kept)
+            if Task.isCancelled { return nil }
+            let hidden = hasClearMark ? max(0, rawCount - kept.count) : 0
+            let hasProblems = ordered.contains(where: \.isProblem)
+            return Displayed(key: key, entries: ordered, summary: computedSummary,
+                             totalCount: kept.count, hiddenCount: hidden,
+                             keptEntries: kept, hasProblems: hasProblems)
+        }
+        let result = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled, let result, viewKey == key else { return }
         displayed = result
         shownCache = (key, result.entries)
+        if case .store(let store) = source {
+            let doc: LogDocument? = (!store.entries.isEmpty || clearMark != nil)
+                ? LogDocument(entries: result.keptEntries, metadata: store.metadata, insights: store.insights)
+                : nil
+            storeCache = (store.revision, clearMark, doc, result.summary)
+        }
     }
 
     /// The newest message at the top, for a log people read from the latest
@@ -197,16 +320,27 @@ public final class LogViewerModel {
     /// The selected rows as text, in the order shown: what ⌘C and Copy put on the pasteboard.
     public var selectionText: String {
         guard !selection.isEmpty else { return "" }
-        return LogDocument.text(of: shownEntries.filter { selection.contains($0.id) })
+        let entries = displayed?.key == viewKey ? displayed!.entries : shownEntries
+        return LogDocument.text(of: entries.filter { selection.contains($0.id) })
     }
 
     /// Messages hidden by Clear, for the header.
     public var hiddenCount: Int {
         guard clearMark != nil else { return 0 }
+        let rev = currentRevision
+        if let displayed, displayed.key.revision == rev, displayed.key.clearMark == clearMark {
+            return displayed.hiddenCount
+        }
         switch source {
         case .file: return max(0, (fileDocument?.entries.count ?? 0) - (cleared?.document.entries.count ?? 0))
         case .store(let store): return max(0, store.entries.count - (document?.entries.count ?? 0))
         }
+    }
+
+    /// True when at least one problem (`warning`, `error`, or `critical`) is in the shown entries.
+    public var hasShownProblems: Bool {
+        if let displayed, displayed.key == viewKey { return displayed.hasProblems }
+        return shownEntries.contains(where: \.isProblem)
     }
 
     public var fileSource: LogFileSource? {
@@ -255,6 +389,49 @@ public final class LogViewerModel {
 
     // MARK: Actions
 
+    /// Selects and scrolls to the next warning, error, or critical entry in display order (wrapping around).
+    @discardableResult
+    public func jumpToNextProblem() -> LogEntry.ID? {
+        jumpToProblem(forward: true)
+    }
+
+    /// Selects and scrolls to the previous warning, error, or critical entry in display order (wrapping around).
+    @discardableResult
+    public func jumpToPreviousProblem() -> LogEntry.ID? {
+        jumpToProblem(forward: false)
+    }
+
+    private func jumpToProblem(forward: Bool) -> LogEntry.ID? {
+        let entries = (displayed?.key == viewKey ? displayed?.entries : nil) ?? shownEntries
+        let problemIndices = entries.indices.filter { entries[$0].isProblem }
+        guard !problemIndices.isEmpty else { return nil }
+
+        let targetIndex: Int
+        if forward {
+            let anchor = entries.lastIndex { selection.contains($0.id) }
+            if let anchor, let next = problemIndices.first(where: { $0 > anchor }) {
+                targetIndex = next
+            } else {
+                targetIndex = problemIndices[0]
+            }
+        } else {
+            let anchor = entries.firstIndex { selection.contains($0.id) }
+            if let anchor, let prev = problemIndices.last(where: { $0 < anchor }) {
+                targetIndex = prev
+            } else {
+                targetIndex = problemIndices[problemIndices.count - 1]
+            }
+        }
+
+        let targetID = entries[targetIndex].id
+        selection = [targetID]
+        let latestID = newestFirst ? entries.first?.id : entries.last?.id
+        if targetID != latestID { followLive = false }
+        scrollToken &+= 1
+        scrollRequest = ScrollRequest(entryID: targetID, token: scrollToken)
+        return targetID
+    }
+
     /// Hides what was logged so far; new messages still appear. The file isn't changed.
     public func clear() {
         switch source {
@@ -263,6 +440,8 @@ public final class LogViewerModel {
             clearMark = ClearMark(file: fileURL, tail: fileTail)
             Task { await updateCleared() }
         case .store(let store):
+            // Drain pending inbox items first so pre-clear messages don't arrive with id > lastID.
+            store.flush()
             clearMark = ClearMark(lastID: store.entries.last?.id ?? 0)
             store.endRepeats()
         }
@@ -273,34 +452,58 @@ public final class LogViewerModel {
         if case .file = source { Task { await updateCleared() } }
     }
 
-    /// Reads the file again; with `force` false, only when it changed.
+    /// Reads the file again; with `force` false, only when it changed (by mtime, size, or file ID).
     public func reload(force: Bool = true) async {
         if force { await refreshFileList() }
         guard let file = fileSource, let url = fileURL else { return }
-        guard let modified = LogFiles.modificationDate(of: url) else {
-            fileDocument = nil
-            fileTail = nil
-            cleared = nil
-            loadError = nil
-            lastModified = nil
-            return
-        }
-        guard force || modified != lastModified else { return }
+        let previousStamp = lastFileStamp
+        let previousTail = force ? nil : fileTail.flatMap { $0.url == url && $0.maxBytes == file.maxBytes ? $0 : nil }
+        let previousDoc = previousTail != nil ? fileDocument : nil
         let parser = file.parser, maxBytes = file.maxBytes
+
+        enum ReloadOutcome: Sendable {
+            case missing
+            case unchanged
+            case loaded(stamp: LogFileStamp, tail: LogFileTail, document: LogDocument)
+        }
+
         do {
-            // Following a file reads only what was added since the last read.
-            let previous = force ? nil : fileTail.flatMap { $0.url == url && $0.maxBytes == maxBytes ? $0 : nil }
-            let (tail, document) = try await Task.detached {
-                let tail = try previous?.updated() ?? LogFiles.tail(of: url, maxBytes: maxBytes)
-                return (tail, tail.parse(with: parser))
+            let outcome: ReloadOutcome = try await Task.detached {
+                guard let stamp = LogFiles.stamp(of: url) else { return .missing }
+                if !force, stamp == previousStamp { return .unchanged }
+                if let previousTail {
+                    let update = try previousTail.update()
+                    let doc = update.parse(with: parser, previous: previousDoc)
+                    return .loaded(stamp: stamp, tail: update.tail, document: doc)
+                } else {
+                    let tail = try LogFiles.tail(of: url, maxBytes: maxBytes)
+                    return .loaded(stamp: stamp, tail: tail, document: tail.parse(with: parser))
+                }
             }.value
+
             guard url == fileURL else { return }   // another file was picked meanwhile
-            fileTail = tail
-            fileDocument = document
-            lastModified = modified
-            loadError = nil
-            await updateCleared()
+            switch outcome {
+            case .missing:
+                fileLoadRevision &+= 1
+                fileDocument = nil
+                fileTail = nil
+                cleared = nil
+                loadError = nil
+                lastModified = nil
+                lastFileStamp = nil
+            case .unchanged:
+                return
+            case .loaded(let stamp, let tail, let document):
+                fileLoadRevision &+= 1
+                fileTail = tail
+                fileDocument = document
+                lastFileStamp = stamp
+                lastModified = stamp.modified
+                loadError = nil
+                await updateCleared()
+            }
         } catch {
+            guard url == fileURL else { return }
             loadError = error.localizedDescription
         }
     }
@@ -316,10 +519,19 @@ public final class LogViewerModel {
 
     private func updateCleared() async {
         guard let fileDocument, let fileTail, let parser = fileSource?.parser else { cleared = nil; return }
-        let mark = clearMark, url = fileURL
-        cleared = await Task.detached {
-            let document = mark?.apply(to: fileDocument, tail: fileTail, file: url, parser: parser) ?? fileDocument
-            return (document: document, summary: LogSummary(entries: document.entries))
+        let mark = clearMark, url = fileURL, loadRev = fileLoadRevision
+        let (document, summary, markExpired) = await Task.detached { () -> (LogDocument, LogSummary, Bool) in
+            if let mark {
+                if let applied = mark.apply(to: fileDocument, tail: fileTail, file: url, parser: parser) {
+                    return (applied, LogSummary(entries: applied.entries), false)
+                }
+                return (fileDocument, LogSummary(entries: fileDocument.entries), true)
+            }
+            return (fileDocument, LogSummary(entries: fileDocument.entries), false)
         }.value
+        // Guard against rapid Clear -> Show All, file switches, or newer reloads while off-main.
+        guard clearMark == mark && fileURL == url && fileLoadRevision == loadRev else { return }
+        if markExpired { clearMark = nil }
+        cleared = (document: document, summary: summary)
     }
 }

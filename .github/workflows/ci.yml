@@ -14,5 +14,7 @@ jobs:
         run: swift --version
       - name: Build (LogKit and LogKitUI)
         run: swift build
+      - name: Build (Release)
+        run: swift build -c release
       - name: Tests
         run: swift test

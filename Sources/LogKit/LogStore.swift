@@ -39,8 +39,8 @@ public final class LogStore {
     ///   - limit: entries kept in memory; older ones stay in the file only.
     public nonisolated init(fileURL: URL? = nil, maxFileBytes: Int = 5_000_000, limit: Int = 20_000) {
         self.fileURL = fileURL
-        self.limit = limit
-        writer = fileURL.map { LogFileWriter(url: $0, maxBytes: maxFileBytes) }
+        self.limit = max(1, limit)
+        writer = fileURL.map { LogFileWriter(url: $0, maxBytes: max(0, maxFileBytes)) }
     }
 
     /// ~/Library/Logs/<app>/<app>.log, where Console.app also finds it.
@@ -50,15 +50,9 @@ public final class LogStore {
 
     /// Logs from anywhere: the app's code, a background task, a tool's output handler.
     /// Lines arrive in the viewer in batches, so a tool printing hundreds of lines doesn't stall it.
-    public nonisolated func post(_ level: LogLevel, _ message: String, source: String) {
-        post(level, message, source: source, date: Date())
-    }
-
-    /// Logs a line that happened at `date`, for lines read from elsewhere with
-    /// their own time (a container, a server). Lines from another day show
-    /// their date too ("11-05 11:43:53"). `detail` is what's behind the
+    /// Lines from another day show their date too ("11-05 11:43:53"). `detail` is what's behind the
     /// message, shown by the entry inspector.
-    public nonisolated func post(_ level: LogLevel, _ message: String, source: String, date: Date, detail: String? = nil) {
+    public nonisolated func post(_ level: LogLevel, _ message: String, source: String, date: Date = Date(), detail: String? = nil) {
         writer?.write(date: date, level: level, source: source, message: message, detail: detail)
         if inbox.add(LogInbox.Item(date: date, level: level, source: source, message: message, detail: detail)) {
             Task { @MainActor in self.flush() }
@@ -78,7 +72,8 @@ public final class LogStore {
 
     public var document: LogDocument { LogDocument(entries: entries, metadata: metadata, insights: insights) }
 
-    private func flush() {
+    /// Moves any posted lines waiting in the inbox into `entries` immediately.
+    public func flush() {
         let items = inbox.take()
         guard !items.isEmpty else { return }
         var updated = entries
@@ -93,14 +88,19 @@ public final class LogStore {
                                         source: item.source, message: item.message, detail: item.detail))
             }
         }
-        if updated.count > limit { updated.removeFirst(updated.count - limit + limit / 10) }
+        if updated.count > limit {
+            let dropCount = min(updated.count, updated.count - limit + limit / 10)
+            updated.removeFirst(dropCount)
+        }
         entries = updated
     }
+
+    private nonisolated static let currentCalendar = Calendar.autoupdatingCurrent
 
     /// "22:14:05", or "11-05 22:14:05" on another day: quick, and the same
     /// in every locale like the log file.
     nonisolated static func clockTime(_ date: Date, now: Date = Date()) -> String {
-        let calendar = Calendar.current
+        let calendar = currentCalendar
         let c = calendar.dateComponents([.month, .day, .hour, .minute, .second], from: date)
         let time = String(format: "%02d:%02d:%02d", c.hour ?? 0, c.minute ?? 0, c.second ?? 0)
         guard !calendar.isDate(date, inSameDayAs: now) else { return time }
@@ -157,9 +157,16 @@ final class LogFileWriter: @unchecked Sendable {
 
     init(url: URL, maxBytes: Int) {
         self.url = url
-        self.maxBytes = maxBytes
+        self.maxBytes = max(0, maxBytes)
         let name = url.deletingPathExtension().lastPathComponent
         previousURL = url.deletingLastPathComponent().appending(path: "\(name).previous.\(url.pathExtension.isEmpty ? "log" : url.pathExtension)")
+    }
+
+    deinit {
+        // Queued blocks strongly retain `self`, so no concurrent work runs on `queue` here.
+        writeRepeats()
+        try? handle?.close()
+        handle = nil
     }
 
     func write(date: Date, level: LogLevel, source: String, message: String, detail: String? = nil) {
@@ -172,31 +179,52 @@ final class LogFileWriter: @unchecked Sendable {
             last = (level, source, message, detail)
             repeats = 1
             repeatsWritten = 1
-            append(LogKitFormat.line(date: date, level: level, source: source, message: message, detail: detail))
+            append(LogKitFormat.line(date: date, level: level, source: source, message: message, detail: detail), allowRotate: true)
         }
     }
 
     /// Waits until every line posted so far is on disk (tests, and before quitting).
     func sync() { queue.sync { writeRepeats() } }
 
+    /// Flushes any pending repeat count and closes the open file handle.
+    func close() {
+        queue.sync {
+            writeRepeats()
+            try? handle?.close()
+            handle = nil
+        }
+    }
+
     /// "  (×N)" under the last line, when it was posted again since.
+    /// Never triggers rotation on its own so a repeat count is never orphaned in a new file.
     private func writeRepeats() {
         guard last != nil, repeats > repeatsWritten else { return }
-        append(LogKitFormat.repeatsLine(repeats))
+        append(LogKitFormat.repeatsLine(repeats), allowRotate: false)
         repeatsWritten = repeats
     }
 
-    private func append(_ line: String) {
+    private func append(_ line: String, allowRotate: Bool) {
         let data = Data((line + "\n").utf8)
         if handle == nil { open() }
         // An empty file stays: rotating it would only replace the previous session with nothing.
-        if size > 0, size + data.count > maxBytes { rotate() }
+        if allowRotate, size > 0, size + data.count > maxBytes { rotate() }
         guard let handle else { return }
         do {
             try handle.write(contentsOf: data)
             size += data.count
         } catch {
+            try? handle.close()
             self.handle = nil
+            open()
+            if let reopened = self.handle {
+                do {
+                    try reopened.write(contentsOf: data)
+                    size += data.count
+                } catch {
+                    try? reopened.close()
+                    self.handle = nil
+                }
+            }
         }
     }
 

@@ -27,11 +27,71 @@ struct FilterTests {
         #expect(LogFilter(query: "retro").apply(to: sample).map(\.id) == [3])
     }
 
-    @Test("Repeats fold into one line with a count")
+    @Test("Repeats fold into one line with a count, preserving distinct details")
     func repeats() {
         let shown = LogFilter(collapseRepeats: true).apply(to: sample)
         #expect(shown.map(\.id) == [0, 1, 3, 4])
         #expect(shown[1].repeats == 2)
+
+        let withDetails = [
+            LogEntry(id: 0, level: .error, source: "Net", message: "request failed", detail: "HTTP 500"),
+            LogEntry(id: 1, level: .error, source: "Net", message: "request failed", detail: "HTTP 502"),
+            LogEntry(id: 2, level: .error, source: "Net", message: "request failed", detail: "HTTP 502"),
+        ]
+        let collapsed = LogFilter.collapsingRepeats(withDetails)
+        #expect(collapsed.count == 2)
+        #expect(collapsed[0].detail == "HTTP 500" && collapsed[0].repeats == 1)
+        #expect(collapsed[1].detail == "HTTP 502" && collapsed[1].repeats == 2)
+    }
+
+    @Test("Search trims whitespace and newlines, supports negative -term exclusion and regex with graceful fallback")
+    func searchModes() {
+        // Trims newlines/tabs
+        #expect(LogFilter(query: " \n\tshader\r\n ").apply(to: sample).map(\.id) == [1, 2])
+        #expect(!LogFilter(query: " \n\t ").narrows(LogFilter()))
+
+        // Negative search (-term)
+        #expect(LogFilter(query: "-dolphin").apply(to: sample).map(\.id) == [0, 3, 4])
+        #expect(LogFilter(query: "App -tick").apply(to: sample).map(\.id) == [0])
+        #expect(LogFilter(query: "-dolphin -app").apply(to: sample).map(\.id) == [3])
+        // Standalone "-" is treated literally, not as an empty exclusion
+        let dashLog = [entry(0, .info, "A", "foo - bar"), entry(1, .info, "A", "plain")]
+        #expect(LogFilter(query: "-").apply(to: dashLog).map(\.id) == [0])
+
+        // Regex search (case-insensitive)
+        var regexFilter = LogFilter(query: "slow\\s+sh[a-z]+", useRegex: true)
+        #expect(regexFilter.isQueryValid)
+        #expect(regexFilter.apply(to: sample).map(\.id) == [1, 2])
+
+        // Invalid regex falls back gracefully to literal case-insensitive matching
+        let bracketLog = [entry(0, .info, "A", "found [unclosed token"), entry(1, .info, "A", "other")]
+        regexFilter.query = "[UNCLOSED"
+        #expect(!regexFilter.isQueryValid)
+        #expect(regexFilter.apply(to: bracketLog).map(\.id) == [0])
+    }
+
+    @Test("noisyMessages only counts entries matching the active level filter")
+    func noisyRespectsLevels() {
+        var log: [LogEntry] = [entry(0, .info, "App", "heartbeat")]
+        for i in 1...10 {
+            log.append(entry(i, .trace, "App", "heartbeat"))
+        }
+        // Trace is disabled by default; 10 hidden trace entries must not hide the 1 info entry.
+        let filter = LogFilter(levels: [.info, .warning, .error, .critical], collapseRepeats: true, repeatLimit: 3)
+        #expect(filter.apply(to: log).map(\.id) == [0])
+        // With trace enabled, total is 11 > 3, so both are considered noisy.
+        let withTrace = LogFilter(levels: Set(LogLevel.allCases), collapseRepeats: true, repeatLimit: 3)
+        #expect(withTrace.apply(to: log).isEmpty)
+    }
+
+    @Test("Filtering stops early when its Task is cancelled")
+    func filterRespectsCancellation() async {
+        let large = (0..<4000).map { entry($0, .info, "App", "line \($0)") }
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return LogFilter(query: "line").apply(to: large)
+        }
+        #expect(await task.value.isEmpty)
     }
 
     @Test("With a repeat limit, Hide Repeats also hides a message below Warning logged too often, even between others")
@@ -283,6 +343,77 @@ struct FileTests {
         #expect(LogFiles.modificationDate(of: link) == written)
         #expect(LogFiles.modificationDate(of: folder.appending(path: "missing.log")) == nil)
     }
+
+    @Test("Negative maxBytes does not crash and clamps cleanly to zero")
+    func negativeMaxBytes() throws {
+        let url = try temporaryFolder().appending(path: "neg.log")
+        try "[00:00:01 INFO A] hello\n".write(to: url, atomically: true, encoding: .utf8)
+        let tail = try LogFiles.tail(of: url, maxBytes: -500)
+        #expect(tail.maxBytes == 0)
+        #expect(tail.data.isEmpty)
+        let updated = try tail.updated()
+        #expect(updated.data.isEmpty)
+    }
+
+    @Test("LogFileTail.updated skips huge growth directly to the end and preserves no-newline slices")
+    func tailLargeJumpAndNoNewline() throws {
+        let url = try temporaryFolder().appending(path: "jump.log")
+        func append(_ text: String) throws {
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(text.utf8))
+            try handle.close()
+        }
+
+        // Large jump (> maxBytes)
+        try "[00:00:00 INFO A] start\n".write(to: url, atomically: false, encoding: .utf8)
+        var tail = try LogFiles.tail(of: url, maxBytes: 120)
+        let burst = (0..<200).map { "[00:00:01 INFO A] burst line \($0)\n" }.joined()
+        try append(burst)
+        tail = try tail.updated()
+        let fresh = try LogFiles.tail(of: url, maxBytes: 120)
+        #expect(tail.data == fresh.data)
+        #expect(tail.startOffset == fresh.startOffset)
+        #expect(tail.text.hasSuffix("burst line 199\n"))
+
+        // No-newline growth past maxBytes keeps the trailing slice instead of wiping all data
+        let noNewlineURL = try temporaryFolder().appending(path: "nonl.log")
+        try String(repeating: "a", count: 40).write(to: noNewlineURL, atomically: false, encoding: .utf8)
+        var noNL = try LogFiles.tail(of: noNewlineURL, maxBytes: 50)
+        let handle = try FileHandle(forWritingTo: noNewlineURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(String(repeating: "b", count: 30).utf8))
+        try handle.close()
+        noNL = try noNL.updated()
+        #expect(noNL.data.count == 50)
+        #expect(noNL.text == String(repeating: "a", count: 20) + String(repeating: "b", count: 30))
+    }
+
+    @Test("LogFileTail.update reports clean incremental appends and unchanged polls")
+    func incrementalTailUpdate() throws {
+        let url = try temporaryFolder().appending(path: "inc.log")
+        let parser = BracketLogParser()
+        try "[00:00:01 INFO A] one\n".write(to: url, atomically: false, encoding: .utf8)
+        let tail1 = try LogFiles.tail(of: url, maxBytes: 4096)
+        let doc1 = tail1.parse(with: parser)
+
+        let noChange = try tail1.update()
+        #expect(noChange.unchanged)
+        #expect(noChange.appended == nil)
+        #expect(noChange.parse(with: parser, previous: doc1).entries == doc1.entries)
+
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("[00:00:02 WARN B] two\n".utf8))
+        try handle.close()
+
+        let grew = try tail1.update()
+        #expect(!grew.unchanged)
+        #expect(grew.appended != nil)
+        let doc2 = grew.parse(with: parser, previous: doc1)
+        #expect(doc2.entries == grew.tail.parse(with: parser).entries)
+        #expect(doc2.entries.map(\.message) == ["one", "two"])
+    }
 }
 
 @Suite("LogStore")
@@ -387,5 +518,65 @@ struct StoreTests {
         let model = LogViewerModel(store: store)
         #expect(model.document?.insights.count == 1)
         #expect(model.document?.metadata.first?.label == "nginx:1.27")
+    }
+
+    @Test("Negative limit and maxFileBytes clamp safely; post supports default date with detail")
+    @MainActor
+    func negativeLimitAndDefaultDate() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        let url = folder.appending(path: "App.log")
+        let store = LogStore(fileURL: url, maxFileBytes: -10, limit: -5)
+        #expect(store.limit == 1)
+        store.post(.info, "first", source: "App", detail: "d1")
+        store.post(.info, "second", source: "App", detail: "d2")
+        store.flush()
+        #expect(store.entries.count == 1)
+        #expect(store.entries[0].message == "second")
+        #expect(store.entries[0].detail == "d2")
+    }
+
+    @Test("Rotation flushes pending repeats to the old file instead of writing an orphaned repeat line")
+    @MainActor
+    func rotationFlushesPendingRepeats() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        let current = folder.appending(path: "App.log")
+        let previous = folder.appending(path: "App.previous.log")
+        // Small enough that line 1 + repeat fits only if repeat stays in old file, and line 2 triggers rotation.
+        let store = LogStore(fileURL: current, maxFileBytes: 60)
+        store.post(.warning, "repeated warning message", source: "App")
+        store.post(.warning, "repeated warning message", source: "App")
+        store.post(.warning, "repeated warning message", source: "App")
+        store.post(.error, "next line triggers rotation", source: "App")
+        store.flushFile()
+
+        let oldText = try String(contentsOf: previous, encoding: .utf8)
+        let newText = try String(contentsOf: current, encoding: .utf8)
+        #expect(oldText.contains("  (×3)"))
+        #expect(!newText.hasPrefix("  (×"))
+        let oldEntries = LogKitFormat.parser.parse(oldText).entries
+        let newEntries = LogKitFormat.parser.parse(newText).entries
+        #expect(oldEntries.count == 1 && oldEntries[0].repeats == 3)
+        #expect(newEntries.count == 1 && newEntries[0].message == "next line triggers rotation")
+    }
+
+    @Test("Deallocating LogStore flushes pending repeats to disk")
+    @MainActor
+    func deinitFlushesRepeats() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        let url = folder.appending(path: "App.log")
+        do {
+            let store = LogStore(fileURL: url)
+            store.post(.info, "ping", source: "App")
+            store.post(.info, "ping", source: "App")
+            store.post(.info, "ping", source: "App")
+            store.flush()
+        }
+        // Give the utility queue a moment to finish and release `store`'s writer.
+        for _ in 0..<50 {
+            if let text = try? String(contentsOf: url, encoding: .utf8), text.contains("  (×3)") { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let entries = try LogFiles.load(url, parser: LogKitFormat.parser).entries
+        #expect(entries.count == 1 && entries[0].repeats == 3)
     }
 }

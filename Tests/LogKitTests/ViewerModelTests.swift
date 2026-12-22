@@ -169,6 +169,116 @@ struct ViewerModelTests {
         model.newestFirst = true
         #expect(model.shownEntries.map(\.message) == ["second", "first"])
     }
+
+    @Test("Replacing a cleared file resets clearMark so no stale Cleared banner stays")
+    func clearMarkResetsOnFileReplacement() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: "app.log")
+        try "[00:00:01 INFO A] session 1\n".write(to: url, atomically: false, encoding: .utf8)
+        let model = LogViewerModel(file: LogFileSource(files: [.init("App", url: url)], parser: BracketLogParser()))
+        await model.reload()
+        model.clear()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(model.clearMark != nil)
+        #expect(model.document?.entries.isEmpty == true)
+
+        // Overwrite with a new session: clearMark must clear itself.
+        try "[00:00:05 INFO A] session 2\n".write(to: url, atomically: false, encoding: .utf8)
+        await model.reload()
+        #expect(model.clearMark == nil)
+        #expect(model.document?.entries.map(\.message) == ["session 2"])
+    }
+
+    @Test("Rapid Clear then Show All does not get overwritten by stale off-main Clear")
+    func rapidClearThenShowAll() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: "app.log")
+        try (0..<200).map { "[00:00:01 INFO A] line \($0)\n" }.joined().write(to: url, atomically: false, encoding: .utf8)
+        let model = LogViewerModel(file: LogFileSource(files: [.init("App", url: url)], parser: BracketLogParser()))
+        await model.reload()
+        model.clear()
+        model.showAll()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(model.clearMark == nil)
+        #expect(model.document?.entries.count == 200)
+    }
+
+    @Test("Clearing a LogStore flushes pending inbox messages so pre-clear lines stay hidden")
+    func clearFlushesPendingInbox() async throws {
+        let store = LogStore()
+        let model = LogViewerModel(store: store)
+        // Post and immediately clear before the async inbox flush Task executes.
+        store.post(.info, "before clear 1", source: "App")
+        store.post(.info, "before clear 2", source: "App")
+        model.clear()
+        store.post(.info, "after clear", source: "App")
+        for _ in 0..<50 where store.entries.count < 3 { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(model.document?.entries.map(\.message) == ["after clear"])
+        #expect(model.hiddenCount == 2)
+    }
+
+    @Test("Follow Live detects same-second appends even when modificationDate is unchanged")
+    func sameSecondAppendDetected() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: "live.log")
+        let fixedDate = Date(timeIntervalSince1970: 1_800_000_000)
+        try "[00:00:01 INFO A] one\n".write(to: url, atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: fixedDate], ofItemAtPath: url.path(percentEncoded: false))
+
+        let model = LogViewerModel(file: LogFileSource(files: [.init("Live", url: url)], parser: BracketLogParser()))
+        await model.reload(force: true)
+        #expect(model.document?.entries.map(\.message) == ["one"])
+
+        // Append and restore the exact same modificationDate (1s timestamp granularity simulation).
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("[00:00:01 INFO A] two\n".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: fixedDate], ofItemAtPath: url.path(percentEncoded: false))
+
+        await model.reload(force: false)
+        #expect(model.document?.entries.map(\.message) == ["one", "two"])
+    }
+
+    @Test("Jump to next and previous problem navigates warnings, errors, and critical entries and pauses Follow Live")
+    func problemNavigation() async throws {
+        let store = LogStore()
+        let model = LogViewerModel(store: store)
+        store.post(.info, "ok 1", source: "App")
+        store.post(.warning, "warn 1", source: "App")
+        store.post(.info, "ok 2", source: "App")
+        store.post(.error, "err 1", source: "App")
+        store.post(.critical, "crit 1", source: "App")
+        store.post(.info, "ok 3", source: "App")
+        store.flush()
+        await model.updateDisplay()
+
+        let ids = store.entries.map(\.id)
+        #expect(model.hasShownProblems)
+        #expect(model.followLive)
+
+        #expect(model.jumpToNextProblem() == ids[1])
+        #expect(model.selection == [ids[1]])
+        #expect(!model.followLive)   // jumped away from latest entry
+        #expect(model.scrollRequest?.entryID == ids[1])
+
+        #expect(model.jumpToNextProblem() == ids[3])
+        #expect(model.jumpToNextProblem() == ids[4])
+        #expect(model.jumpToNextProblem() == ids[1])   // wraps around
+
+        #expect(model.jumpToPreviousProblem() == ids[4])   // wraps backward
+        #expect(model.jumpToPreviousProblem() == ids[3])
+
+        // No problems when filtered out
+        model.filter.levels = [.info]
+        await model.updateDisplay()
+        #expect(!model.hasShownProblems)
+        #expect(model.jumpToNextProblem() == nil)
+        #expect(model.jumpToPreviousProblem() == nil)
+    }
 }
 
 @Suite("Entry details")

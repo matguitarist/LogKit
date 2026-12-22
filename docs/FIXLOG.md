@@ -69,3 +69,31 @@ Symptom: picking a file that can't be read (from the Log File menu or Open Log F
 Cause: `LogViewerModel.fileURL`'s didSet reset the raw document but not `cleared` (the shown copy) nor `clearMark`, and a failed read never replaces them.
 Fix: changing `fileURL` resets the shown document, its summary, the load error and the Clear mark.
 Rule: when the thing a view shows changes, reset every cache derived from the old one at the same place, not only the source.
+
+## 2026-12-22 LogViewer recomputed store summaries on the main actor
+
+Symptom: `LogViewer` still filtered Clear and computed `LogSummary` across 20,000 entries on `@MainActor` on every store update despite `updateDisplay()`.
+Cause: `LogViewer.body` read `model.document`, `model.summary`, `model.shownEntries`, and `model.hiddenCount`, each falling back synchronously to `storeState(store)`.
+Fix: `LogViewer` reads only O(1) flags and off-main `Displayed` snapshots; `updateDisplay()` computes entries, summary, counts, and problem presence off `@MainActor` and populates `storeCache`.
+Rule: never call synchronous fallback getters from a SwiftUI view body when an off-main snapshot pipeline owns the work.
+
+## 2026-12-22 LogFileTail.updated() could spike RAM or wipe buffered data
+
+Symptom: a 200 MB burst read all 200 MB into RAM before trimming to `maxBytes`, and trimming a slice with no newline wiped the entire buffer.
+Cause: `updated()` called `readToEnd()` without checking `size - endOffset > maxBytes` and defaulted `lineStart` to `endIndex` when no `0x0A` existed in the tail slice.
+Fix: delegate directly to `LogFiles.tail` when growth exceeds `maxBytes` (and cap reads to `maxBytes + 1`), and keep the last `maxBytes` slice when no newline is present.
+Rule: bound every incremental read to the target window before allocating, and never discard data when a delimiter is absent.
+
+## 2026-12-22 Clear banner stayed stuck after rotation and missed pending store messages
+
+Symptom: replacing a cleared file left `"Cleared at … · 0 earlier messages hidden"` visible, rapid Clear→Show All could race, and messages posted just before Clear on a `LogStore` appeared after Clear.
+Cause: `updateCleared()` ignored `nil` from `mark.apply`, didn't verify `clearMark`/`fileURL` after `await`, and `clear()` didn't flush the `LogStore` inbox before recording `lastID`.
+Fix: reset `clearMark = nil` when `mark.apply` returns `nil`, guard state identity after `await`, and call `store.flush()` before creating `ClearMark(lastID:)`.
+Rule: validate captured state after every `await`, clear expired marks explicitly, and drain pending queues before taking a watermark.
+
+## 2026-12-22 LogFileWriter could orphan a repeat count after rotation and misparse multiline prefixes
+
+Symptom: rotating right before writing `"  (×N)"` placed the repeat line at line 1 of the new log file, and multiline messages starting with `"  │ "` or `"  (×"` were misread as details or repeats.
+Cause: `writeRepeats()` went through `append()` with rotation enabled, and `LogKitFormat.line` did not escape continuation lines that matched its extra-line prefixes.
+Fix: write pending repeat counts with rotation disabled (and flush in `deinit`/`close`), retry write errors after reopening, and escape conflicting continuation lines with `"  \\ "`.
+Rule: keep metadata lines attached to their parent record across rotation boundaries, and escape any format-reserved line prefix on continuation lines.

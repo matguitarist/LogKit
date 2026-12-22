@@ -91,4 +91,44 @@ struct ParserTests {
         #expect(document.entries.map(\.displayCode) == ["I", "E"])
         #expect(document.metadata.first?.label == "2 lines")
     }
+
+    @Test("Multiline messages with continuation lines resembling details or repeat counts round-trip intact")
+    func multilineEscapingRoundTrip() {
+        let message = "Tree output:\n  │ branch one\n  (×4)\n  \\ already escaped\nnormal line"
+        let line = LogKitFormat.line(
+            date: Date(timeIntervalSince1970: 1_793_934_845),
+            level: .warning,
+            source: "CLI",
+            message: message,
+            detail: "actual detail\nsecond detail"
+        ) + "\n" + LogKitFormat.repeatsLine(3) + "\n"
+        let parsed = LogKitFormat.parser.parse(line)
+        #expect(parsed.entries.count == 1)
+        #expect(parsed.entries[0].message == message)
+        #expect(parsed.entries[0].detail == "actual detail\nsecond detail")
+        #expect(parsed.entries[0].repeats == 3)
+    }
+
+    @Test("Incremental parseAppended matches full parse for new lines, continuations, details, repeats and finish")
+    func incrementalParseAppended() throws {
+        let url = URL(filePath: "/tmp/inc.log")
+        let parser = LogKitFormat.parser { doc in
+            doc.metadata = [LogMetadata("\(doc.entries.count) entries", symbol: "number")]
+        }
+        let date = Date(timeIntervalSince1970: 1_793_934_845)
+        let part1 = LogKitFormat.line(date: date, level: .info, source: "App",
+                                      message: "hello\n  │ literal", detail: "d1") + "\n"
+        let part2 = "  │ d2\n" + LogKitFormat.repeatsLine(4) + "\n"
+            + LogKitFormat.line(date: date, level: .error, source: "App", message: "boom") + "\n"
+        let fullText = part1 + part2
+        let tail = LogFileTail(url: url, maxBytes: 10_000, data: Data(fullText.utf8), startOffset: 0)
+        let initial = parser.parse(part1)
+        let incremental = parser.parseAppended(part2, onto: initial, tail: tail)
+        let full = parser.parse(fullText)
+        #expect(incremental.entries == full.entries)
+        #expect(incremental.metadata == full.metadata)
+        #expect(incremental.entries[0].message == "hello\n  │ literal")
+        #expect(incremental.entries[0].detail == "d1\nd2")
+        #expect(incremental.entries[0].repeats == 4)
+    }
 }

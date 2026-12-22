@@ -4,6 +4,15 @@ import Foundation
 /// (SMAPI, the Script Extender, an emulator), or uses one of the built-in ones.
 public protocol LogParser: Sendable {
     func parse(_ text: String) -> LogDocument
+    /// Parses text appended to the end of `document` without reparsing earlier lines.
+    /// Defaults to reparsing `tail` in full.
+    func parseAppended(_ appended: String, onto document: LogDocument, tail: LogFileTail) -> LogDocument
+}
+
+public extension LogParser {
+    func parseAppended(_ appended: String, onto document: LogDocument, tail: LogFileTail) -> LogDocument {
+        tail.parse(with: self)
+    }
 }
 
 /// What a line-based parser finds on a line that starts an entry.
@@ -29,10 +38,20 @@ public struct ParsedLine: Sendable, Equatable {
 public struct LineLogParser: LogParser {
     private let parseLine: @Sendable (Substring) -> ParsedLine?
     private let finish: @Sendable (inout LogDocument) -> Void
+    private let extractsLogKitExtras: Bool
 
     public init(parseLine: @escaping @Sendable (Substring) -> ParsedLine?,
                 finish: @escaping @Sendable (inout LogDocument) -> Void = { _ in }) {
         self.parseLine = parseLine
+        self.finish = finish
+        self.extractsLogKitExtras = false
+    }
+
+    init(parseLine: @escaping @Sendable (Substring) -> ParsedLine?,
+         extractsLogKitExtras: Bool,
+         finish: @escaping @Sendable (inout LogDocument) -> Void = { _ in }) {
+        self.parseLine = parseLine
+        self.extractsLogKitExtras = extractsLogKitExtras
         self.finish = finish
     }
 
@@ -53,6 +72,41 @@ public struct LineLogParser: LogParser {
             }
         }
         var document = LogDocument(entries: entries)
+        if extractsLogKitExtras { LogKitFormat.readExtras(&document, from: 0) }
+        finish(&document)
+        return document
+    }
+
+    public func parseAppended(_ appended: String, onto previous: LogDocument, tail: LogFileTail) -> LogDocument {
+        var entries = previous.entries
+        let firstNewIndex = entries.count
+        var trailingContinuation: [Substring] = []
+        var sawNewEntry = false
+        LogLines.forEach(in: appended) { line in
+            if let parsed = parseLine(line) {
+                sawNewEntry = true
+                entries.append(LogEntry(id: entries.count, time: parsed.time, level: parsed.level, code: parsed.code,
+                                        source: parsed.source, message: parsed.message))
+            } else if !line.isEmpty {
+                if entries.isEmpty {
+                    sawNewEntry = true
+                    entries.append(LogEntry(id: 0, level: .info, source: "", message: String(line)))
+                } else if !sawNewEntry {
+                    trailingContinuation.append(line)
+                } else {
+                    entries[entries.count - 1].message += "\n" + String(line)
+                }
+            }
+        }
+        if !trailingContinuation.isEmpty {
+            if extractsLogKitExtras {
+                LogKitFormat.applyExtras(lines: trailingContinuation, to: &entries[firstNewIndex - 1])
+            } else {
+                entries[firstNewIndex - 1].message += "\n" + trailingContinuation.joined(separator: "\n")
+            }
+        }
+        var document = LogDocument(entries: entries, truncated: tail.truncated)
+        if extractsLogKitExtras { LogKitFormat.readExtras(&document, from: firstNewIndex) }
         finish(&document)
         return document
     }
@@ -95,6 +149,10 @@ public struct BracketLogParser: LogParser {
         LineLogParser(parseLine: Self.parseLine, finish: finish).parse(text)
     }
 
+    public func parseAppended(_ appended: String, onto document: LogDocument, tail: LogFileTail) -> LogDocument {
+        LineLogParser(parseLine: Self.parseLine, finish: finish).parseAppended(appended, onto: document, tail: tail)
+    }
+
     public static func parseLine(_ line: Substring) -> ParsedLine? {
         guard line.first == "[", let close = line.firstIndex(of: "]") else { return nil }
         let inside = line[line.index(after: line.startIndex)..<close]
@@ -117,38 +175,82 @@ public struct BracketLogParser: LogParser {
 /// Under a message, lines starting with "  │ " are its details, and "  (×12)"
 /// says how many times it was logged in a row.
 public enum LogKitFormat {
-    public static let parser = LineLogParser(parseLine: parseLine, finish: readExtras)
+    public static let parser = LineLogParser(parseLine: parseLine, extractsLogKitExtras: true)
 
     /// LogKit's format with the app's own finish step (metadata, insights);
     /// details and repeat counts are read first.
     public static func parser(finish: @escaping @Sendable (inout LogDocument) -> Void) -> LineLogParser {
-        LineLogParser(parseLine: parseLine, finish: { document in
-            readExtras(&document)
-            finish(&document)
-        })
+        LineLogParser(parseLine: parseLine, extractsLogKitExtras: true, finish: finish)
     }
 
     static let detailPrefix = "  │ "
+    static let repeatsPrefix = "  (×"
+    static let escapePrefix = "  \\ "
+
+    private static let calendarCache = GregorianCalendarCache()
 
     /// Moves detail lines and repeat counts out of the messages into
     /// `LogEntry.detail` and `LogEntry.repeats`.
     public static func readExtras(_ document: inout LogDocument) {
-        for index in document.entries.indices where document.entries[index].message.utf8.contains(0x0A) {
+        readExtras(&document, from: 0)
+    }
+
+    static func readExtras(_ document: inout LogDocument, from startIndex: Int) {
+        guard startIndex < document.entries.count else { return }
+        for index in startIndex..<document.entries.count where document.entries[index].message.utf8.contains(0x0A) {
             var message: [Substring] = [], detail: [Substring] = []
             var repeats: Int?
-            for line in document.entries[index].message.split(separator: "\n", omittingEmptySubsequences: false) {
-                if line.hasPrefix(detailPrefix) {
+            var unescaped = false
+            let lines = document.entries[index].message.split(separator: "\n", omittingEmptySubsequences: false)
+            for (offset, line) in lines.enumerated() {
+                if offset == 0 {
+                    message.append(line)
+                } else if line.hasPrefix(escapePrefix) {
+                    message.append(line.dropFirst(escapePrefix.count))
+                    unescaped = true
+                } else if line.hasPrefix(detailPrefix) {
                     detail.append(line.dropFirst(detailPrefix.count))
-                } else if line.hasPrefix("  (×"), line.hasSuffix(")"), let count = Int(line.dropFirst(4).dropLast()) {
+                } else if line.hasPrefix(repeatsPrefix), line.hasSuffix(")"),
+                          let count = Int(line.dropFirst(repeatsPrefix.count).dropLast()) {
                     repeats = count
                 } else {
                     message.append(line)
                 }
             }
-            guard !detail.isEmpty || repeats != nil else { continue }
+            guard !detail.isEmpty || repeats != nil || unescaped else { continue }
             document.entries[index].message = message.joined(separator: "\n")
             if !detail.isEmpty { document.entries[index].detail = detail.joined(separator: "\n") }
             if let repeats { document.entries[index].repeats = repeats }
+        }
+    }
+
+    /// Applies newly appended continuation lines (e.g. a deferred `  (×N)` or `  │ ` detail)
+    /// to an already-parsed entry without re-scanning earlier unescaped lines.
+    static func applyExtras(lines: [Substring], to entry: inout LogEntry) {
+        var messageExtra: [Substring] = []
+        var detailExtra: [Substring] = []
+        var repeats: Int?
+        for line in lines {
+            if line.hasPrefix(escapePrefix) {
+                messageExtra.append(line.dropFirst(escapePrefix.count))
+            } else if line.hasPrefix(detailPrefix) {
+                detailExtra.append(line.dropFirst(detailPrefix.count))
+            } else if line.hasPrefix(repeatsPrefix), line.hasSuffix(")"),
+                      let count = Int(line.dropFirst(repeatsPrefix.count).dropLast()) {
+                repeats = count
+            } else {
+                messageExtra.append(line)
+            }
+        }
+        if !messageExtra.isEmpty {
+            entry.message += "\n" + messageExtra.joined(separator: "\n")
+        }
+        if !detailExtra.isEmpty {
+            let joined = detailExtra.joined(separator: "\n")
+            entry.detail = entry.detail.map { $0 + "\n" + joined } ?? joined
+        }
+        if let repeats {
+            entry.repeats = repeats
         }
     }
 
@@ -176,8 +278,24 @@ public enum LogKitFormat {
                             timeZone: TimeZone = .current) -> String {
         // "[] " marks a missing source when the message itself starts with "[",
         // so "[Steam] connected" doesn't read back as from Steam.
-        let source = !source.isEmpty ? "[\(source)] " : message.hasPrefix("[") ? "[] " : ""
-        var line = "\(timestamp(date, timeZone: timeZone)) \(level.code) \(source)\(message)"
+        let sourcePrefix = !source.isEmpty ? "[\(source)] " : message.hasPrefix("[") ? "[] " : ""
+        let formattedMessage: String
+        if message.utf8.contains(0x0A) {
+            let parts = message.split(separator: "\n", omittingEmptySubsequences: false)
+            var lines: [String] = []
+            lines.reserveCapacity(parts.count)
+            for (offset, part) in parts.enumerated() {
+                if offset > 0 && (part.hasPrefix(detailPrefix) || part.hasPrefix(repeatsPrefix) || part.hasPrefix(escapePrefix)) {
+                    lines.append(escapePrefix + part)
+                } else {
+                    lines.append(String(part))
+                }
+            }
+            formattedMessage = lines.joined(separator: "\n")
+        } else {
+            formattedMessage = message
+        }
+        var line = "\(timestamp(date, timeZone: timeZone)) \(level.code) \(sourcePrefix)\(formattedMessage)"
         if let detail, !detail.isEmpty {
             for part in detail.split(separator: "\n", omittingEmptySubsequences: false) {
                 line += "\n" + detailPrefix + part
@@ -188,8 +306,7 @@ public enum LogKitFormat {
 
     /// "2026-11-06T22:14:05-05:00", built by hand: DateFormatter isn't Sendable.
     public static func timestamp(_ date: Date, timeZone: TimeZone = .current) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
+        let calendar = calendarCache.calendar(for: timeZone)
         let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         let offset = timeZone.secondsFromGMT(for: date)
         let sign = offset < 0 ? "-" : "+"
@@ -197,5 +314,21 @@ public enum LogKitFormat {
         return String(format: "%04d-%02d-%02dT%02d:%02d:%02d%@%02d:%02d",
                       c.year ?? 0, c.month ?? 0, c.day ?? 0, c.hour ?? 0, c.minute ?? 0, c.second ?? 0,
                       sign, hours, minutes)
+    }
+}
+
+private final class GregorianCalendarCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calendars: [TimeZone: Calendar] = [:]
+
+    func calendar(for timeZone: TimeZone) -> Calendar {
+        lock.withLock {
+            if let cached = calendars[timeZone] { return cached }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            if calendars.count >= 16 { calendars.removeAll(keepingCapacity: true) }
+            calendars[timeZone] = calendar
+            return calendar
+        }
     }
 }
