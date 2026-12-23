@@ -30,7 +30,7 @@ macOS 14 or later. English, French, German, Spanish, Brazilian Portuguese and Si
 SwiftPM (`Package.swift`):
 
 ```swift
-.package(url: "https://github.com/matguitarist/LogKit", from: "0.7.0"),
+.package(url: "https://github.com/matguitarist/LogKit", from: "0.8.0"),
 // in the app target:
 .product(name: "LogKitUI", package: "LogKit"),
 ```
