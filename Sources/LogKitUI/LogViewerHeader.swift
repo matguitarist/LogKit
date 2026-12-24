@@ -28,34 +28,18 @@ struct LogViewerHeader: View {
             }
             .font(.callout)
 
-            HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(LogLevel.allCases, id: \.self) { level in
-                            levelChip(level, count: summary.counts[level, default: 0])
-                        }
-                    }
+            // One row when it fits; else the filters go under the levels, so
+            // no level is cut off.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    levelChips
+                    Spacer(minLength: 8)
+                    filters
                 }
-                if summary.sources.count > 1 {
-                    sourceMenu
+                VStack(alignment: .leading, spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) { levelChips }
+                    HStack(spacing: 6) { filters }
                 }
-                if let source = model.filter.source {
-                    Button {
-                        model.filter.source = nil
-                    } label: {
-                        Label(String(localized: "Source: \(source.isEmpty ? "—" : source)", bundle: .module), systemImage: "xmark.circle.fill")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                regexToggle
-                Toggle(String(localized: "Hide Repeats", bundle: .module), isOn: $model.filter.collapseRepeats)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .help(model.filter.repeatLimit.map {
-                        String(localized: "Show a message logged again and again once, and hide messages logged more than \($0) times", bundle: .module)
-                    } ?? String(localized: "Show a message logged again and again once, with how many times", bundle: .module))
-                countSummary
             }
             .fixedSize(horizontal: false, vertical: true)
 
@@ -73,6 +57,40 @@ struct LogViewerHeader: View {
         .padding(.horizontal)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    private var levelChips: some View {
+        HStack(spacing: 6) {
+            ForEach(LogLevel.allCases, id: \.self) { level in
+                levelChip(level, count: summary.counts[level, default: 0])
+            }
+        }
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private var filters: some View {
+        if summary.sources.count > 1 {
+            sourceMenu
+        }
+        if let source = model.filter.source {
+            Button {
+                model.filter.source = nil
+            } label: {
+                Label(String(localized: "Source: \(source.isEmpty ? "—" : source)", bundle: .module), systemImage: "xmark.circle.fill")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        regexToggle
+        Toggle(String(localized: "Hide Repeats", bundle: .module), isOn: $model.filter.collapseRepeats)
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .lineLimit(1)
+            .help(model.filter.repeatLimit.map {
+                String(localized: "Show a message logged again and again once, and hide messages logged more than \($0) times", bundle: .module)
+            } ?? String(localized: "Show a message logged again and again once, with how many times", bundle: .module))
+        countSummary
     }
 
     private var sourceMenu: some View {

@@ -116,6 +116,36 @@ public final class LogViewerModel {
         var token: Int
     }
     private(set) var scrollRequest: ScrollRequest?
+
+    /// The viewer is on screen: when it closes, its rows disappear too.
+    var isShown = false
+    /// The newest message is on screen, so "Jump to Latest" isn't needed.
+    var isLatestVisible = true
+    @ObservationIgnored private(set) var visibleLatestID: LogEntry.ID?
+
+    /// The newest message among the rows shown.
+    var latestShownID: LogEntry.ID? {
+        newestFirst ? displayed?.entries.first?.id : displayed?.entries.last?.id
+    }
+
+    func rowAppeared(_ id: LogEntry.ID) {
+        guard id == latestShownID else { return }
+        visibleLatestID = id
+        isLatestVisible = true
+    }
+
+    /// Scrolling away from the newest message pauses Follow Live. Its row also
+    /// disappears when Clear, a filter or a new session changes the rows, and
+    /// when the viewer closes: following goes on then.
+    func rowDisappeared(_ id: LogEntry.ID) async {
+        guard id == latestShownID else { return }
+        if visibleLatestID == id { visibleLatestID = nil }
+        // Rows go first: the viewer's own onDisappear, or the row coming back, follows.
+        try? await Task.sleep(for: .milliseconds(50))
+        guard isShown, id == latestShownID, visibleLatestID != id else { return }
+        isLatestVisible = false
+        followLive = false
+    }
     private var scrollToken = 0
 
     @ObservationIgnored private var shownCache: (key: ViewKey, entries: [LogEntry])?

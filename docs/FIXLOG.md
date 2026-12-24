@@ -97,3 +97,17 @@ Symptom: rotating right before writing `"  (×N)"` placed the repeat line at lin
 Cause: `writeRepeats()` went through `append()` with rotation enabled, and `LogKitFormat.line` did not escape continuation lines that matched its extra-line prefixes.
 Fix: write pending repeat counts with rotation disabled (and flush in `deinit`/`close`), retry write errors after reopening, and escape conflicting continuation lines with `"  \\ "`.
 Rule: keep metadata lines attached to their parent record across rotation boundaries, and escape any format-reserved line prefix on continuation lines.
+
+## 2026-12-24 Clear and choosing a source turned off Follow Live
+
+Symptom: after Clear (⌘K) in a log file, "New messages appear here as they're logged" stayed on screen and none ever did; choosing a source stopped following too.
+Cause: the viewer took the newest row's `onDisappear` for the person scrolling away. The row also goes when Clear, a filter or a new session changes the rows, and when the viewer closes, and a file is only read again while Follow Live is on.
+Fix: `LogViewerModel.rowDisappeared(_:)` pauses only when the viewer is still on screen, the row is still the newest one shown, and it hasn't come back 50 ms later.
+Rule: a row's `onDisappear` says the row is gone, not why; before treating it as scrolling, check that the row still belongs to the list and the list to the screen.
+
+## 2026-12-24 Follow Live stopped short of the newest messages
+
+Symptom: messages added to a long log stayed below the bottom of the list, and coming back to the log's page showed its start.
+Cause: `scrollTo` ran in the same update that added the rows, before the list had them and knew their heights; and on coming back, the newest message hadn't changed, so nothing asked to scroll.
+Fix: the viewer scrolls again 100 ms later, and when its list appears.
+Rule: scroll to a new row after the list has laid it out, and set the starting position when a view appears, not only when its data changes.

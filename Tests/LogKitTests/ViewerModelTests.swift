@@ -243,6 +243,65 @@ struct ViewerModelTests {
         #expect(model.document?.entries.map(\.message) == ["one", "two"])
     }
 
+    /// A viewer on screen, showing `count` messages and following the newest.
+    private func following(_ count: Int) async throws -> (store: LogStore, model: LogViewerModel, latest: LogEntry.ID) {
+        let store = LogStore()
+        let model = LogViewerModel(store: store)
+        for index in 0..<count { store.post(index == 0 ? .warning : .info, "line \(index)", source: index == 0 ? "Mod" : "Game") }
+        store.flush()
+        model.isShown = true
+        await model.updateDisplay()
+        let latest = try #require(model.latestShownID)
+        model.rowAppeared(latest)
+        return (store, model, latest)
+    }
+
+    @Test("Scrolling away from the newest message pauses Follow Live")
+    func scrollingAwayPauses() async throws {
+        let (_, model, latest) = try await following(5)
+        await model.rowDisappeared(latest)
+        #expect(!model.followLive)
+        #expect(!model.isLatestVisible)
+    }
+
+    @Test("Clear and choosing a source keep following, though the newest row goes away")
+    func changingRowsKeepsFollowing() async throws {
+        let (store, model, latest) = try await following(5)
+        model.filter.source = "Mod"
+        await model.updateDisplay()
+        await model.rowDisappeared(latest)
+        #expect(model.followLive)
+        model.filter.source = nil
+        model.clear()
+        await model.updateDisplay()
+        #expect(model.latestShownID == nil)
+        await model.rowDisappeared(latest)
+        #expect(model.followLive)
+        store.post(.info, "after", source: "Game")
+        store.flush()
+        await model.updateDisplay()
+        #expect(model.displayed?.entries.map(\.message) == ["after"])
+    }
+
+    @Test("Closing the viewer keeps following for when it opens again")
+    func closingKeepsFollowing() async throws {
+        let (_, model, latest) = try await following(5)
+        async let left: Void = model.rowDisappeared(latest)
+        model.isShown = false   // the viewer's onDisappear, after its rows'
+        await left
+        #expect(model.followLive)
+    }
+
+    @Test("A newest row that comes right back keeps following")
+    func rowComingBackKeepsFollowing() async throws {
+        let (_, model, latest) = try await following(5)
+        let left = Task { await model.rowDisappeared(latest) }
+        while model.visibleLatestID != nil { await Task.yield() }
+        model.rowAppeared(latest)
+        await left.value
+        #expect(model.followLive)
+    }
+
     @Test("Jump to next and previous problem navigates warnings, errors, and critical entries and pauses Follow Live")
     func problemNavigation() async throws {
         let store = LogStore()

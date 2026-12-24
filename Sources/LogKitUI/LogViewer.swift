@@ -13,7 +13,6 @@ public struct LogViewer: View {
     @Bindable private var model: LogViewerModel
     private let options: LogViewerOptions
     @State private var insightsExpanded = true
-    @State private var isLatestVisible = true
     @State private var programmaticScrollCount = 0
 
     public init(model: LogViewerModel, options: LogViewerOptions = LogViewerOptions()) {
@@ -31,6 +30,8 @@ public struct LogViewer: View {
                 if model.fileSource != nil { await model.watch() }
             }
             .task(id: model.viewKey) { await model.updateDisplay(debounced: true) }
+            .onAppear { model.isShown = true }
+            .onDisappear { model.isShown = false }
     }
 
     @ViewBuilder
@@ -74,14 +75,10 @@ public struct LogViewer: View {
                 LogRow(entry: entry, sourceColor: options.sourceColor(entry.source)) { model.filter.source = $0 }
                     .listRowBackground(entry.isProblem ? entry.level.color.opacity(0.08) : Color.clear)
                     .id(entry.id)
-                    .onAppear {
-                        if entry.id == latestID { isLatestVisible = true }
-                    }
+                    .onAppear { model.rowAppeared(entry.id) }
                     .onDisappear {
-                        if entry.id == latestID, programmaticScrollCount == 0 {
-                            isLatestVisible = false
-                            if model.followLive { model.followLive = false }
-                        }
+                        guard programmaticScrollCount == 0 else { return }
+                        Task { await model.rowDisappeared(entry.id) }
                     }
             }
             .listStyle(.plain)
@@ -117,7 +114,7 @@ public struct LogViewer: View {
                 }
             }
             .overlay(alignment: model.newestFirst ? .topTrailing : .bottomTrailing) {
-                if !entries.isEmpty, (!model.followLive || !isLatestVisible) {
+                if !entries.isEmpty, (!model.followLive || !model.isLatestVisible) {
                     Button {
                         model.followLive = true
                         scrollToLatest(proxy: proxy, latestID: latestID)
@@ -135,6 +132,10 @@ public struct LogViewer: View {
                     .padding(12)
                     .help(String(localized: "Scroll to the newest messages and resume Follow Live", bundle: .module))
                 }
+            }
+            .onAppear {
+                // Back on the page: the rows are there already, so latestID doesn't change.
+                if model.followLive { scrollToLatest(proxy: proxy, latestID: latestID) }
             }
             .onChange(of: latestID) {
                 guard model.followLive else { return }
@@ -156,9 +157,14 @@ public struct LogViewer: View {
 
     private func scrollToLatest(proxy: ScrollViewProxy, latestID: LogEntry.ID?) {
         guard let latestID else { return }
-        isLatestVisible = true
-        performProgrammaticScroll {
-            proxy.scrollTo(latestID, anchor: model.newestFirst ? .top : .bottom)
+        model.isLatestVisible = true
+        let anchor: UnitPoint = model.newestFirst ? .top : .bottom
+        performProgrammaticScroll { proxy.scrollTo(latestID, anchor: anchor) }
+        // Again once the list has the new rows and knows their heights: before that, it stops short.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard model.followLive, model.latestShownID == latestID else { return }
+            performProgrammaticScroll { proxy.scrollTo(latestID, anchor: anchor) }
         }
     }
 
