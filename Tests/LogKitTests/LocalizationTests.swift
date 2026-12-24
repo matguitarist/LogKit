@@ -13,6 +13,24 @@ struct LocalizationTests {
             .appending(path: "Sources/LogKitUI/Resources/Localizable.xcstrings")
     }
 
+    /// LogKitUI's resources, with the catalog compiled. `swift build` before
+    /// Swift 6.4 (CI's) copies the catalog as is, and only Xcode compiles it:
+    /// then it's compiled here, the way Xcode does.
+    private static func compiledStrings() throws -> Bundle {
+        let built = Bundle.logKitUIResources
+        if built.path(forResource: "fr", ofType: "lproj") != nil { return built }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "LogKitTests-\(UUID().uuidString).bundle")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let tool = Process()
+        tool.executableURL = URL(filePath: "/usr/bin/xcrun")
+        tool.arguments = ["xcstringstool", "compile", "--output-directory", folder.path(percentEncoded: false),
+                          catalogURL.path(percentEncoded: false)]
+        try tool.run()
+        tool.waitUntilExit()
+        try #require(tool.terminationStatus == 0)
+        return try #require(Bundle(url: folder))
+    }
+
     @Test("Every viewer string is translated into every language the apps ship")
     func everyStringTranslated() throws {
         let json = try JSONSerialization.jsonObject(with: Data(contentsOf: Self.catalogURL)) as? [String: Any]
@@ -55,7 +73,7 @@ struct LocalizationTests {
         }
 
         // Runtime verification via the compiled LogKitUI resource bundle.
-        let bundle = Bundle.logKitUIResources
+        let bundle = try Self.compiledStrings()
         func localized(_ key: String.LocalizationValue, locale id: String) -> String {
             var resource = LocalizedStringResource(key, bundle: .atURL(bundle.bundleURL))
             resource.locale = Locale(identifier: id)
